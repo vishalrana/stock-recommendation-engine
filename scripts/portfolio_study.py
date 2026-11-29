@@ -393,6 +393,20 @@ def edgar_rows(owner: int, acc: str, filed: str, doc: Dict[str, Any]) -> List[Di
              "trans_date": pd.Timestamp(d), "code": c, "accepted": doc["accepted"]} for d, c in doc["trades"]]
 
 
+def with_retry_pass(items: Sequence[Any], fn, failed, label: str, pause: float = 60.0) -> Dict[Any, Any]:
+    """fn over items (4 threads, throttled by sec_get); items whose result `failed(result)` are tried once
+    more after a pause (EDGAR answers some requests with 504 for a minute or more)."""
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        out = dict(zip(items, pool.map(fn, items)))
+    again = [i for i, r in out.items() if failed(r)]
+    if again:
+        logger.info("%s: %d failed, trying them once more after %.0fs", label, len(again), pause)
+        time.sleep(pause)
+        for i in again:
+            out[i] = fn(i)
+    return out
+
+
 def jaccard(a: Set, b: Set) -> Optional[float]:
     return (len(a & b) / len(a | b)) if (a or b) else None
 
@@ -440,23 +454,13 @@ def cmd_insider() -> int:
     logger.info("EDGAR %d: %d insiders (%d bought an S&P 500 member in 2008, the cross-check set)", EDGAR_YEAR, len(need), len(u2_owners))
 
     # Filing lists, then filings (2005 for all; 2006-2007 for the cross-check set)
-    def listing(o):
-        yrs = {EDGAR_YEAR} | (set(CROSSCHECK_YEARS) if o in u2_owners else set())
-        return o, owner_form4s(sec, o, yrs)
-
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        lists = dict(pool.map(listing, need))
+    lists = with_retry_pass(need, lambda o: owner_form4s(sec, o, {EDGAR_YEAR} | (set(CROSSCHECK_YEARS) if o in u2_owners else set())),
+                            lambda r: r is None, "EDGAR filing lists")
     jobs = [(o, acc, fd) for o, lst in lists.items() if lst for acc, fd in lst]
     logger.info("EDGAR filings to read: %d (owner lists unreadable: %d)", len(jobs), sum(1 for v in lists.values() if v is None))
-
-    def one(job):
-        o, acc, fd = job
-        return job, fetch_filing(sec, o, acc)
-
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        fetched = list(pool.map(one, jobs))
+    fetched = with_retry_pass(jobs, lambda j: fetch_filing(sec, j[0], j[1]), lambda r: r[1] is None, "EDGAR filings")
     erows, failures, date_mismatch = [], [], 0
-    for (o, acc, fd), (status, doc) in fetched:
+    for (o, acc, fd), (status, doc) in fetched.items():
         if doc is None:
             failures.append({"owner": o, "accession": acc, "filed": fd, "status": str(status)})
             continue
@@ -505,8 +509,8 @@ def cmd_insider() -> int:
             status, doc = fetch_filing(sec, int(owner), acc)
         return acc, (doc or {}).get("accepted"), str(status), (doc or {}).get("filed")
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        acc_rows = list(pool.map(accept, list(need_acc.itertuples(index=False, name=None))))
+    acc_rows = list(with_retry_pass(list(need_acc.itertuples(index=False, name=None)), accept, lambda r: r[1] is None,
+                                    "Acceptance times").values())
     acceptance = pd.DataFrame(acc_rows, columns=["accession", "accepted", "status", "filed"])
     acc_mismatch = int(sum(1 for a_, f_ in zip(acceptance["accepted"], acceptance["filed"])
                            if a_ is not None and f_ is not None and pd.notna(a_) and a_.date() != f_))

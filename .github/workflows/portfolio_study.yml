@@ -1,0 +1,169 @@
+name: Portfolio study (2008-2022)
+
+# The pre-registered portfolio study (docs/portfolio-study.md): P1 (C6-ranked), P1v (volatility-managed P1)
+# and P2 (opportunistic insiders) on U2 from the 2008-01-31 to the 2022-08-31 signal, decided by the five-part
+# rule with Holm across the three; U1 is reported for confirmation only (scripts/portfolio_study.py).
+# A run with `limit` is a smoke run: it is marked smoke in the trials registry and decides nothing.
+# The insider job stops the study when the EDGAR route for 2005 fails its cross-check against the data sets.
+
+on:
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: 'Smoke run: only the first N S&P 500 members and N production-universe stocks (empty = full)'
+        required: false
+        default: ''
+
+concurrency:
+  group: portfolio-study
+  cancel-in-progress: false
+
+permissions:
+  contents: write   # the trials registry is pushed to main
+
+env:
+  PYTHONPATH: .
+  SKIP_NLP: 'true'
+  SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+  LIMIT_ARG: ${{ inputs.limit && format('--limit {0}', inputs.limit) || '' }}
+
+jobs:
+  universe:
+    name: Ticker lists
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.17'
+          cache: 'pip'
+      - run: |
+          python -m pip install pip==26.2.1
+          pip install -r requirements.lock
+      - name: Installed versions (job summary)
+        if: always()
+        shell: bash
+        run: |
+          { echo "### Environment"; echo; echo '```'; python --version; pip freeze; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: U1 (today's production universe), S&P 500 members 2007-2022, ETFs
+        run: python scripts/portfolio_study.py universe $LIMIT_ARG
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portfolio-universe
+          path: outputs/portfolio_universe.json
+          retention-days: 90
+
+  prices:
+    name: Long histories from 2004
+    needs: universe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.17'
+          cache: 'pip'
+      - run: |
+          python -m pip install pip==26.2.1
+          pip install -r requirements.lock
+      - uses: actions/download-artifact@v4
+        with:
+          name: portfolio-universe
+          path: outputs
+      - name: Build the long histories
+        run: python scripts/portfolio_study.py prices
+      - name: Save the prices
+        uses: actions/cache/save@v4
+        with:
+          path: data/backtest_history_long/*.parquet
+          key: portfolio-prices-${{ github.run_id }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: portfolio-prices-summary
+          path: |
+            outputs/portfolio_prices_summary.json
+            outputs/swing/long_history_failures.csv
+          if-no-files-found: warn
+          retention-days: 90
+
+  insider:
+    name: Form 4 data (data sets 2006-2022, EDGAR 2005, cross-check)
+    needs: universe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.17'
+          cache: 'pip'
+      - run: |
+          python -m pip install pip==26.2.1
+          pip install -r requirements.lock
+      - uses: actions/download-artifact@v4
+        with:
+          name: portfolio-universe
+          path: outputs
+      - name: Data sets, EDGAR Form 4s filed in 2005, cross-check, acceptance times
+        run: python scripts/portfolio_study.py insider
+      - name: Save the insider data
+        uses: actions/cache/save@v4
+        with:
+          path: data/portfolio_study
+          key: portfolio-insider-${{ github.run_id }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: portfolio-insider-summary
+          path: outputs/portfolio_insider_summary.json
+          if-no-files-found: warn
+          retention-days: 90
+
+  study:
+    name: P1, P1v, P2 and the pass rule
+    needs: [prices, insider]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.17'
+          cache: 'pip'
+      - run: |
+          python -m pip install pip==26.2.1
+          pip install -r requirements.lock
+      - uses: actions/download-artifact@v4
+        with:
+          name: portfolio-universe
+          path: outputs
+      - name: Restore the prices
+        uses: actions/cache/restore@v4
+        with:
+          path: data/backtest_history_long/*.parquet
+          key: portfolio-prices-${{ github.run_id }}
+          fail-on-cache-miss: true
+      - name: Restore the insider data
+        uses: actions/cache/restore@v4
+        with:
+          path: data/portfolio_study
+          key: portfolio-insider-${{ github.run_id }}
+          fail-on-cache-miss: true
+      - name: Run the study
+        run: python scripts/portfolio_study.py run --markdown "$GITHUB_STEP_SUMMARY"
+      - name: Persist trials (config/research_trials.jsonl on main)
+        if: always()
+        run: python scripts/persist_trials.py outputs/research_trials.jsonl --run-id "${{ github.run_id }}" --push
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: portfolio-study-results
+          path: |
+            outputs/portfolio_study.json
+            outputs/portfolio_monthly.csv
+            outputs/research_trials.jsonl
+          if-no-files-found: warn
+          retention-days: 90

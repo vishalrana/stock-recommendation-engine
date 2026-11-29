@@ -1128,3 +1128,39 @@ Its decisions were D1–D5. Nothing here changes the production Ideas configurat
 
 - **User decision D1 (2026-11-29):** research on US data reopens for a different product, a monthly portfolio. This follows the quality study, which ended Ideas profit research. The Ideas engine, the swing sleeves, the forward test, the review rules and every frozen evidence file are unchanged.
 - **Pre-registration:** `docs/portfolio-study.md`, the user's text verbatim, before any study run, with a pointer in CLAUDE.md. It covers three designs on 2008–2022: P1 a ranked C6 portfolio, P1v a volatility-managed P1, and P2 opportunistic insiders. It fixes their measures, a five-part pass rule with Holm across the three, and the decision.
+- **Merged (#86):** commit `4dc55731fa7b`, 2026-11-29 05:15:49 UTC (CI 46228188565 on the PR, 46228381789 on main), file sha256 `2fd608556853…`. No study run or study code existed before it.
+
+### Data check and option (a)
+
+- **STOP rule:** P2's classification at the 2008 month-ends needs each insider's open-market trades in 2005–2007. The SEC Insider Transactions Data Sets start at 2006Q1 (2005Q4 and earlier return 404), and 888 officer and director buyers in that year's S&P 500 companies made 2008 purchases. This was reported with three options: (a) take the 2005 Form 4s from EDGAR, (b) start P2 at 2009-01-31, (c) drop P2.
+- **The user's reply:** the study request again, unchanged, with D2 ("run the study exactly as pre-registered"). Only (a) leaves the registered design unchanged, so the study takes (a).
+  - The insiders who need 2005 are the 2008 buyers with trades in both 2006 and 2007.
+  - For them, the study reads their own filing lists (data.sec.gov submissions) and each Form 4 filed in 2005: the full text, with the header acceptance time and the ownershipDocument XML. These are the filings the data sets are built from.
+- **Cross-check, fixed before any run:** the same route on the U2 insiders' Form 4s filed in 2006–2007 must reproduce the data sets' (insider, year, month) cells with a P or S trade, with a Jaccard index of at least 0.98. Otherwise the insider job stops the study.
+  - A local preview on 8 insiders (34 filings) matched exactly. It is a code check, not the check of record.
+
+### Implementation (`scripts/portfolio_study.py`, `.github/workflows/portfolio_study.yml`)
+
+Four jobs: ticker lists, long histories from 2004, Form 4 data (data sets 2006Q1–2022Q3, EDGAR 2005, the cross-check, acceptance times), and the study. Nothing shared was changed: C6, the membership, the price builder and the SEC providers are called as they are. Readings of points the text leaves open, fixed before any run:
+
+- **U2 and U1**
+  - U2 has no dollar-volume floor (the swing program's Liquid(t) adds ADV20 ≥ $5M).
+  - U1 is, at each month-end, the 1,000 highest ADV20 among today's production-universe stocks passing the same three filters.
+- **Trades and returns**
+  - A stock without a bar at the entry open is not bought; the next name in rank order is.
+  - A holding without a bar is valued at its last close.
+  - Equal weights are restored at every rebalance. Costs are 10 bps per side of Σ|target − drifted weight|; the last positions are marked, not sold.
+- **P1v:** the volatility comes from P1's daily open-to-open returns. Until P1 has 126 sessions, it comes from a warm-up P1 run from the 2007-06-29 signal, used for nothing else.
+- **P2**
+  - Each insider (reporting-owner CIK) is classified on original Form 4s, codes P and S, in any issuer, by transaction date.
+  - Routine means one calendar month with a trade in each of the three prior years (Cohen, Malloy and Pomorski).
+  - A purchase counts for the month-end of its filing month when accepted by 20:00 ET on that month's last session. Form 4s are dated on their acceptance day, so only filings dated on that session need the EDGAR header time.
+  - Filings accepted after the cutoff, or on a later non-session day of the same month, count for no month (the text's "during that month").
+  - History counts once its filing is known by the cutoff.
+- **Statistics**
+  - Cash at 0% (rf = 0); alpha is 12 × the monthly intercept; 12-month moving blocks.
+  - Blocks go by return month.
+  - The placebo draws eligible, tradable U2 names, at P1v's exposure for P1v. Months without holdings count as a zero difference.
+- **Earnings share:** an 8-K item 2.02 reaction session after the entry open, up to and including the exit session.
+
+Tests: `tests/test_portfolio_study.py`, 35 tests, registered in `scripts/run_all_regressions.py`.

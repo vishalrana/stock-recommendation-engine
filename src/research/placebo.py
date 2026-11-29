@@ -229,8 +229,9 @@ class PlaceboEngine:
         return arr
 
     def evaluate_book(self, trades: List[Dict[str, Any]], idea_atr: Callable[[Dict[str, Any]], float], n: int,
-                      ci_fn=None) -> Dict[str, Any]:
-        """Book percentile vs the placebo distribution and paired diff vs the per-idea placebo median."""
+                      ci_fn=None, annotate: bool = False) -> Dict[str, Any]:
+        """Book percentile vs the placebo distribution and paired diff vs the per-idea placebo median.
+        annotate: also write each idea's placebo median into its dict (placebo_median), to pool books later."""
         rows, draws = [], []
         for t in trades:
             if t.get("beta_adjusted_pct") is None or not np.isfinite(t["beta_adjusted_pct"]):
@@ -240,6 +241,9 @@ class PlaceboEngine:
                 continue
             rows.append(t)
             draws.append(arr)
+        if annotate:
+            for t, arr in zip(rows, draws):
+                t["placebo_median"] = round(float(np.median(arr)), 4)
         if len(rows) < 30:
             return {"n_ideas": len(rows), "placebo_draws": n, "note": "too few ideas"}
         mat = np.vstack(draws)                      # ideas x draws

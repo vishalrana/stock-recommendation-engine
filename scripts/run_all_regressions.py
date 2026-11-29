@@ -84,6 +84,7 @@ TEST_SUITES = [
     "tests/test_swing_integrity.py",
     "tests/test_forward_test_stats.py",
     "tests/test_forward_test_review.py",
+    "tests/test_quality_study.py",
 ]
 
 

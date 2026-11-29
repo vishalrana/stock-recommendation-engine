@@ -19,6 +19,7 @@ from jobs.generate_swing_signals import (blocked_until, ledger_key, processed_se
 from scripts.check_swing_ledger import differences, effective, expected
 from scripts.correct_swing_records import first_run_end, ledger_redates, plan, replay_book
 from scripts.merge_ledger import merge
+from scripts import swing_replay_compare as src_cmp
 from src.swing.engine import g0_book_state
 from src.swing.rules import check_g0
 from src.trade_hygiene import SessionCalendar
@@ -187,6 +188,38 @@ class TestPlan(unittest.TestCase):
         self.assertEqual(doc["counts"]["before"]["pairs_with_several_open"], 1)
         self.assertEqual(doc["counts"]["after"]["pairs_with_several_open"], 0)
         self.assertEqual(doc["counts"]["changes"], {"void": 1})
+
+
+class TestReplayCompare(unittest.TestCase):
+    """scripts/swing_replay_compare.py: book state and causes (report only)."""
+
+    def test_blocked_matches_run_books_open_and_cooldown(self):
+        book = {("AAA", "2026-11-02"): {"status": "closed", "exit_date": "2026-11-05", "exit_reason": "stop"},
+                ("BBB", "2026-11-02"): {"status": "open", "exit_date": None, "exit_reason": None}}
+        self.assertEqual(src_cmp.blocked(book, "AAA", "2026-11-04", CAL), "open (signal 2026-11-02)")
+        self.assertIn("cooling down until 2026-11-20", src_cmp.blocked(book, "AAA", "2026-11-19", CAL))   # 11 sessions on
+        self.assertIsNone(src_cmp.blocked(book, "AAA", "2026-11-20", CAL))
+        self.assertEqual(src_cmp.blocked(book, "BBB", "2026-11-25", CAL), "open (signal 2026-11-02)")
+        self.assertIsNone(src_cmp.blocked(book, "BBB", "2026-11-02", CAL))       # only earlier signals block
+
+    def test_replay_only_causes(self):
+        live = {("AAA", "2026-11-02"): {"status": "open", "exit_date": None, "exit_reason": None}}
+        c = lambda t, s, issued=(), runs=(), sl="T": src_cmp.replay_only_cause(sl, t, s, live, set(issued), list(runs), CAL)
+        self.assertTrue(c("AAA", "2026-11-04").startswith("live book: the pair was open"))
+        self.assertIn("issued other signals", c("BBB", "2026-11-04", issued=[("T", "2026-11-04")]))
+        self.assertEqual(c("BBB", "2026-11-04"), "no scheduled live run processed this session")
+        stale = {"run_id": 1, "stale": True, "insider_incomplete": False, "done": True}
+        self.assertTrue(c("BBB", "2026-11-04", runs=[stale]).startswith("stale data on the night"))
+        ins = dict(stale, stale=False, insider_incomplete=True)
+        self.assertTrue(c("BBB", "2026-11-04", runs=[ins], sl="I").startswith("insider data incomplete"))
+        self.assertIn("did not trigger it", c("BBB", "2026-11-04", runs=[ins], sl="T"))
+
+    def test_exit_causes(self):
+        lv = {"status": "open", "exit_date": None, "exit_reason": None, "pending_exit": None}
+        rp = {"status": "closed", "exit_date": "2026-11-20", "exit_reason": "stop"}
+        self.assertIn("no exit yet", src_cmp.exit_cause(lv, rp))
+        self.assertIn("sells at the next open", src_cmp.exit_cause(dict(lv, pending_exit="time"), rp))
+        self.assertIn("does not occur", src_cmp.exit_cause(dict(rp, pending_exit=None), dict(lv, status="open")))
 
 
 if __name__ == "__main__":

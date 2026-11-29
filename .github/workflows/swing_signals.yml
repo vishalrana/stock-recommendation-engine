@@ -19,9 +19,23 @@ on:
         required: false
         default: false
         type: boolean
+      replay_report:
+        description: 'Replay every sleeve and compare it with the live book (reads Supabase, writes nothing)'
+        required: false
+        default: false
+        type: boolean
+      replay_start:
+        description: 'Replay: first signal session'
+        required: false
+        default: '2026-10-13'
+      replay_end:
+        description: 'Replay: the session the bars must end on (the live book compared)'
+        required: false
+        default: ''
 
 permissions:
   contents: write          # ledger push to the signals-ledger branch
+  actions: read            # replay comparison: the scheduled runs' logs
 
 concurrency:
   group: swing-signals-daily
@@ -71,6 +85,7 @@ jobs:
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
           APPRISE_URLS: ${{ secrets.APPRISE_URLS }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           DRY_RUN_FLAG=""
           if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
@@ -80,6 +95,11 @@ jobs:
             git fetch -q origin signals-ledger
             DRY_RUN_FLAG="--dry-run --plan-corrections outputs/swing_corrections_plan.json"
           fi
+          if [ "${{ github.event.inputs.replay_report }}" = "true" ]; then
+            python scripts/swing_replay_compare.py nights --since "${{ github.event.inputs.replay_start }}" --out outputs/swing_nights.json
+            DRY_RUN_FLAG="--dry-run --replay-report outputs/swing_replay.json --replay-nights outputs/swing_nights.json --replay-start ${{ github.event.inputs.replay_start }}"
+            if [ -n "${{ github.event.inputs.replay_end }}" ]; then DRY_RUN_FLAG="$DRY_RUN_FLAG --replay-end ${{ github.event.inputs.replay_end }}"; fi
+          fi
           python jobs/generate_swing_signals.py $DRY_RUN_FLAG
 
       - name: Upload the correction plan
@@ -88,6 +108,16 @@ jobs:
         with:
           name: swing-corrections-plan
           path: outputs/swing_corrections_plan.json
+          retention-days: 90
+
+      - name: Upload the replay comparison
+        if: always() && github.event.inputs.replay_report == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: swing-replay
+          path: |
+            outputs/swing_replay.json
+            outputs/swing_nights.json
           retention-days: 90
 
       - name: Save swing live cache
@@ -104,7 +134,7 @@ jobs:
 
       # always(): a failed engine step may already have written Supabase rows; their ledger lines must follow
       - name: Push forward ledger to the signals-ledger branch
-        if: always() && github.event.inputs.dry_run != 'true' && github.event.inputs.plan_corrections != 'true'
+        if: always() && github.event.inputs.dry_run != 'true' && github.event.inputs.plan_corrections != 'true' && github.event.inputs.replay_report != 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
@@ -125,7 +155,7 @@ jobs:
 
       # swing_signals, the jsonl ledger and swing_ledger name the same BUYs and SELLs (exit 1 otherwise)
       - name: Ledger consistency
-        if: always() && github.event.inputs.dry_run != 'true' && github.event.inputs.plan_corrections != 'true'
+        if: always() && github.event.inputs.dry_run != 'true' && github.event.inputs.plan_corrections != 'true' && github.event.inputs.replay_report != 'true'
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}

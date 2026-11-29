@@ -949,3 +949,177 @@ Run `created_at` minus the cron slot, for every scheduled run since 2026-10-14. 
   - The dry run on fixtures, 46159215427, ran only the fixture step: no live outcomes, no commit.
   - `tests/test_forward_test_review.py` checks that M1 on run 40205392302's 1,631 issued ideas reproduces its recorded −0.79%/idea (CI −1.39 to −0.22). Those ideas are copied to `data/forward_test/` because the run's artifact expires around 2027-01-23.
   - LIVE through 2026-11-27: 61 ideas from 27 successful sessions (counts only).
+
+## Quality study, health-check fix and swing replay (2026-11-29)
+
+The user's request of 2026-11-29 had three parts:
+- fix the health check;
+- run a pre-registered "quality" study of strict Ideas versions on 2008–2022;
+- compare a swing replay with the corrected live book.
+
+Its decisions were D1–D5. Nothing here changes the production Ideas configuration, a swing sleeve, the forward test, the review rules or a frozen evidence file. No forward-test return was computed or reported: the study uses signals before 2022-10-01, and the swing comparison lists signals and exits only.
+
+### Health check: the session by deadline (#80)
+
+- **Cause:** the 14:07 UTC check starts 7–10 hours late, often after the 21:15 UTC close. `latest_completed_session(now)` then named that day's session, whose nightly and swing hadn't run yet, so the check failed on weekdays for no reason.
+- **Fix:** `deadline_session(now)` checks the latest NYSE session whose nightly and swing were due by 18:00 UTC the day after it.
+  - The nightly check is unchanged.
+  - The swing marker accepts that session or a later one, because an on-time check runs after the next session's swing.
+  - Limit, in a `shortcut:` comment: `swing_sleeve_status` keeps only the latest session, so a session the job skipped entirely is caught only by a check that runs before the next session's swing.
+  - The weekly checks are unchanged.
+- Tests: on time, 9 h late and 12 h late, on a weekday and at the weekend. 15 health tests pass.
+- CI 46212309683; merged 2026-11-29 01:51 UTC (`e12163d`), before Monday 30 November's scheduled check.
+
+### Pre-registration (#81)
+
+- `docs/quality-study.md` is the user's text verbatim (sha256 `b380e02f…`), with a pointer in CLAUDE.md's rules.
+- Merge commit `9ea36b25e8a0`, 2026-11-29 01:54:39 UTC, CI 46213121652. No Ideas harness run on data before 2022-10-21 had started.
+
+### Harness (#82, CI 46215267777)
+
+`scripts/validate_backtest_pipeline.py --block B1|B2|B3` runs one block with an empty book, behind flags:
+
+- **Data:** the long histories (`scripts/build_long_history.py`, built from 2006 by `--study-data`) from two years before the block's first signal to 120 days after its last. Holds are at most 25 sessions, so ideas open at the block's end exit on later bars.
+- **Scoring:** the adopted `config/strategy_performance.json` (`adopted_from.run_id` must be 39384088732), as the live scan scores. The 2022–2026 harness scores with walk-forward evidence instead.
+- **VIX override:** the live scan's VIX>40 override, with ^VIX closes. The harness never applied it ("No VIX history"). Here it forces the bear regime on the sessions it covers.
+- **SEC:** filings and rights offerings from 2007 (8-K item 2.02 with acceptance times; checked for AAPL, JPM, CAKE and WMT before the build).
+- **Liquidity on actual prices:** the $5 floor reads the traded close (`UNADJ_CLOSE`) and dollar volume the split-adjusted close (`NOMINAL_CLOSE`). The total-return close sits far below the traded price over 2008–2022 (AAPL in 2008: about $4 against about $150). Frames without these columns follow the old rule exactly (tested).
+- **Versions:** Q1 `no_trend_following` and Q2 `pead_only` are setup filters, each in its own book. Q3 `best_idea_of_week` is built from Q0's issued ideas:
+  - the highest score of the ISO week, ties broken by the earlier session and then by ticker;
+  - entry at the open after the week's last session, with the original levels;
+  - skipped when the earnings or event-lock check fails at that session, or when the open is at or below the stop or at or above T1;
+  - the hold counts from the new fill.
+- **Statistics:**
+  - Per-idea placebo medians are kept for pooling.
+  - The one-sided p comes from the same 2,000 month-block resamples as the CI (`block_bootstrap_stats`; the CI is unchanged, tested against the old code).
+  - The mean at 20 bps per side is the 10 bps mean minus 0.20.
+- **Pooling:** `scripts/quality_study.py combine` pools the three blocks and applies the five-part rule with Holm across Q1–Q3. It refuses smoke, partial or mixed runs.
+
+### Runs
+
+- **Smoke run 46215533679** (`limit` 150 stocks, block B3 only, placebo 20) is marked smoke in the registry (Q0-B3 to Q3-B3) and was never used for the decision. Its combine step answered "NO DECISION" by design.
+- **Full run 46216103651** (commit `09e3e89`, code as #82–#84; success):
+  - Data job: long histories for 5,570 stocks, 15 sector ETFs, SPY and ^VIX, plus SEC filings from 2007. 30 minutes.
+  - Blocks ran in parallel: B1 33 minutes, B2 55, B3 59. No block came near the 6-hour limit, so none was split.
+  - The combine step pooled the blocks and applied the rule.
+  - The reference jobs ran alongside.
+- **Reference check:** the harness changes leave the 2022–2026 results unchanged.
+  - The data job downloaded run 40205392302's window: 2022-10-21 is bar 260 and the last bar is 2026-10-09, before the forward test; tickers Yahoo returned nothing for got empty files.
+  - The harness then ran at `9ea36b2` (before the changes) and at `09e3e89`. Trades and statistics are identical (`base_equals_head`).
+  - Head against run 40205392302: 1,598 of its 1,631 closed ideas match (98%), with a mean of −0.795 against −0.798.
+  - Overall, head has 1,626 issued ideas against 1,640, and −0.815%/idea (CI −1.423 to −0.233) against −0.793 (CI −1.393 to −0.224).
+  - The rest is data that changed upstream: today's security master has 5,570 stocks against 5,595 on 2026-10-25, and Yahoo has revised some prices. The run's own cached inputs were evicted.
+- **Trials** (`config/research_trials.jsonl`, phase `quality`): Q0–Q3 for B1, B2 and B3 (run 46216103651), two reference records (`production`, base and head), and the four smoke records.
+
+### Results (pre-registered measures; beta-adjusted % per closed idea at 10 bps per side)
+
+| Version | Window | Ideas | Closed | Beta-adjusted %/idea (95% CI) | Placebo paired diff (95% CI) | Holm p | Mean at 20 bps | Rules 1 2 3 4 5 |
+|---|---|---|---|---|---|---|---|---|
+| Q0 | full | 4,666 | 4,666 | -0.220 (-0.487 to +0.059) | +0.288 (+0.022 to +0.576) | (raw 0.940) | -0.420 | reported only |
+| Q0 | B1 | 934 | 934 | -0.306 (-0.654 to +0.026) | -0.108 (-0.462 to +0.280) | | | |
+| Q0 | B2 | 2,098 | 2,098 | -0.200 (-0.526 to +0.142) | +0.317 (+0.009 to +0.645) | | | |
+| Q0 | B3 | 1,634 | 1,634 | -0.195 (-0.800 to +0.474) | +0.478 (-0.108 to +1.108) | | | |
+| Q1 | full | 211 | 211 | -0.438 (-1.274 to +0.452) | -0.261 (-1.080 to +0.592) | 1.000 | -0.638 | pass fail fail fail fail |
+| Q1 | B1 | 54 | 54 | -0.048 (-1.351 to +1.341) | +0.159 (-1.209 to +1.626) | | | |
+| Q1 | B2 | 66 | 66 | -0.293 (-1.780 to +1.204) | -0.206 (-1.771 to +1.414) | | | |
+| Q1 | B3 | 91 | 91 | -0.774 (-2.068 to +0.843) | -0.551 (-1.711 to +0.927) | | | |
+| Q2 | full | 5 | 5 | -0.959 (-1.659 to -0.063) | -0.461 (-1.599 to +0.635) | 1.000 | -1.159 | fail fail fail fail fail |
+| Q2 | B1 | 3 | 3 | -0.629 (-1.774 to +0.821) | +0.092 (-1.352 to +1.449) | | | |
+| Q2 | B2 | 2 | 2 | -1.453 (-1.843 to -1.063) | -1.292 (-2.275 to -0.309) | | | |
+| Q2 | B3 | 0 | 0 | n/a | n/a | | | |
+| Q3 | full | 478 | 478 | +0.097 (-0.812 to +1.397) | +0.509 (-0.390 to +1.800) | 1.000 | -0.103 | pass fail fail fail fail |
+| Q3 | B1 | 126 | 126 | -0.186 (-0.847 to +0.493) | +0.079 (-0.533 to +0.755) | | | |
+| Q3 | B2 | 200 | 200 | -0.513 (-1.134 to +0.106) | +0.094 (-0.541 to +0.709) | | | |
+| Q3 | B3 | 152 | 152 | +1.135 (-1.349 to +5.375) | +1.413 (-1.123 to +5.648) | | | |
+
+| Version | Ideas a month | Exits (stop / expiry) | 5th percentile, worst idea (%) | Break-even (bps per side) | One-sided p (raw) |
+|---|---|---|---|---|---|
+| Q0 | 26.362 | 1837 / 2829 | -7.891, -17.301 | -0.98 | 0.940 |
+| Q1 | 1.192 | 87 / 124 | -9.098, -12.679 | -11.9 | 0.838 |
+| Q2 | 0.028 | 0 / 5 | -1.829, -1.843 | -37.95 | 0.982 |
+| Q3 | 2.701 | 196 / 282 | -7.556, -18.485 | 14.87 | 0.488 |
+
+- Rules: 1, at least 100 closed ideas; 2, mean and CI lower bound above 0 with Holm p < 0.05; 3, placebo paired difference and its CI lower bound above 0; 4, every block above 0; 5, the mean above 0 at 20 bps per side.
+- **Why the books are small:** setups are scored with the frozen evidence, as the live scan scores. Its expectancy scores are PEAD 28.5, Pullback Recovery 29.3, Cross-Sectional 27.2, Trend Following 32.5, Sector Rotation 37.8 and Mean Reversion 39.4. Mean Reversion runs only in sideways and bear regimes.
+  - So Q0 is 95% Trend Following.
+  - PEAD has 9,724–15,865 raw setups a block, but only 5–8 reach 65.
+  - Mean Reversion and Pullback Recovery issue nothing.
+  - The live forward test shows the same mix: its 61 LIVE ideas are 58 Trend Following and 3 Cross-Sectional (counts only).
+- VIX>40 sessions forced bear: 138 in B1, 1 in B2, 35 in B3.
+
+### Decision (D3)
+
+**No version passes. Ideas profit research ends:** the engine stays a screener, with no further tuning for profit on US data. The forward test and its reviews continue unchanged.
+- The decision rests on the full non-smoke run 46216103651, all three blocks, one commit.
+- A pass would have been weak evidence anyway: survivorship flatters these results. 40% of S&P 500 member-days in 2008 and 9% in 2022 have no bar in today's universe.
+
+### Data coverage by signal year
+
+| Year | Stocks with prices | Stock setups | Setups with a known earnings date | Unknown-date rejections (unknown / SEC unavailable) | S&P 500 member-days with no bar |
+|---|---|---|---|---|---|
+| 2008 | 2,299 | 7,737 | 81.5% | 2 / 0 | 40.15% |
+| 2009 | 2,342 | 30,200 | 80.43% | 175 / 19 | 37.62% |
+| 2010 | 2,446 | 50,589 | 83.71% | 355 / 37 | 35.28% |
+| 2011 | 2,503 | 42,450 | 83.87% | 264 / 25 | 34.25% |
+| 2012 | 2,614 | 51,160 | 85.39% | 381 / 41 | 31.89% |
+| 2013 | 2,726 | 77,835 | 87.35% | 538 / 61 | 29.76% |
+| 2014 | 2,873 | 69,108 | 84.88% | 485 / 68 | 28.7% |
+| 2015 | 3,003 | 49,411 | 88.65% | 196 / 27 | 26.93% |
+| 2016 | 3,091 | 53,192 | 85.68% | 234 / 40 | 23.84% |
+| 2017 | 3,222 | 79,624 | 86.2% | 528 / 53 | 20.86% |
+| 2018 | 3,395 | 67,672 | 88.74% | 312 / 45 | 18.91% |
+| 2019 | 3,552 | 69,191 | 88.57% | 295 / 43 | 16.38% |
+| 2020 | 3,801 | 58,880 | 87.09% | 168 / 30 | 13.21% |
+| 2021 | 4,265 | 107,577 | 86.58% | 411 / 49 | 11.32% |
+| 2022 | 4,412 | 24,389 | 84.83% | 36 / 6 | 9.07% |
+
+- Setups are the raw stock setups. A known earnings date means the production earnings gate had a date at the setup.
+- SEC: each block refused 46 companies (about 1%) whose older pages don't fit the acceptance-time convention. The production rule fails closed on those and rejects their ideas as SEC-unavailable. Foreign filers without 8-K item 2.02 count as unknown.
+- The gauge is the share of S&P 500 member-days with no bar in today's production universe (fja05680/sp500).
+
+### Swing replay comparison (D5, report only: #83, #84)
+
+- **Method:** `run_book` for each sleeve from an empty book over signals 2026-10-13 to 2026-11-27, on the live job's context and data rules, compared with the corrected live book (voided excluded). Nothing was voided or added.
+- **Runs:** T, E, N and P come from run 46218128468. Sleeve I comes from run 46215599553: in 46218128468 the insider data was incomplete, so I was not replayed.
+- **Corrected label:** run 46215599553 labelled session 2026-10-30 "no scheduled live run". Its run, 41178793179, failed at the job level and its log is gone; #84 corrected the label.
+- **Causes, in short:**
+  - Most differences are book cascades: one side held a pair open or cooling down because of an earlier difference.
+  - Session 2026-10-30 was never scanned live (failed run).
+  - Sleeve I skipped every night its insider data was incomplete.
+  - Data changed since the night (first session 2026-10-13, Yahoo revisions).
+  - Next-earnings dates known today (exits of E).
+
+#### T (run 46218128468): live 515, replay 518, both 470, replay only 48, live only 45, exits differ 0
+- Replay only, scanned that night; did not trigger on the night's data (23): BNY 10-13, CATY 10-13, CHMG 10-13, CSX 10-13, FULT 10-13, KO 10-13, MSGK 10-13, PEBO 10-13, WABC 10-13, BMO 10-14, DBX 10-15, WKC 10-15, IDT 10-29, ELV 11-05, INSW 11-06, MUSA 11-06, SN 11-06, CBRL 11-13, SCL 11-17, UNP 11-19, BEN 11-24, BWLP 11-24, LAMR 11-25
+- Replay only, live book held the pair (14): CSWC 10-15, UFCS 10-15, GOOD 10-20, IPAR 10-20, TBBB 10-20, CSWC 11-03, MSGK 11-11, CSX 11-13, CATY 11-17, DHT 11-19, FRO 11-19, FULT 11-19, PEBO 11-19, LFST 11-25
+- Replay only, live run of 2026-10-30 failed (41178793179) (11): DHT 10-30, FRO 10-30, GIC 10-30, GSL 10-30, HSHP 10-30, MSM 10-30, MTRN 10-30, NAT 10-30, OGE 10-30, PK 10-30, XHR 10-30
+- Live only, replay book held the pair (34): BMO 10-15, WABC 10-15, BNY 10-16, CSX 10-16, KO 10-19, CATY 10-20, CHMG 10-20, FULT 10-20, WKC 10-23, PEBO 10-26, MSGK 10-27, DHT 11-02, FRO 11-02, GIC 11-02, HSHP 11-02, MSM 11-02, MTRN 11-02, NAT 11-02, PK 11-02, XHR 11-02, IDT 11-05, OGE 11-05, CSWC 11-09, ELV 11-09, GSL 11-10, MUSA 11-10, CBRL 11-16, SN 11-18, CATY 11-19, DHT 11-20, INSW 11-20, PK 11-23, UNP 11-23, BWLP 11-25
+- Live only, no raw trigger on today's bars (9): MSGS 10-13, TBBB 10-13, UFCS 10-13, BKH 10-15, GOOD 10-16, KVUE 10-19, NWE 10-20, EWBC 11-19, LFST 11-24
+- Live only, G0 on today's bars: Earnings within 5 sessions (earnings dates known today, including reports filed since the night) (2): CSWC 10-14, IPAR 10-19
+
+#### E (run 46218128468): live 124, replay 134, both 121, replay only 13, live only 3, exits differ 5
+- Replay only, live run of 2026-10-30 failed (41178793179) (13): BHC 10-30, CROX 10-30, CVNA 10-30, DFIN 10-30, EPAC 10-30, GKOS 10-30, HAPN 10-30, INSM 10-30, LKQ 10-30, MAX 10-30, MGM 10-30, TDOC 10-30, UPBD 10-30
+- Live only, no raw trigger on today's bars (3): CRGY 10-19, WDFC 10-23, ZBH 11-05
+- Exit differs, BETR 10-15: live closed 2026-11-13 next_earnings / replay closed 2026-11-11 next_earnings (next-earnings date known today)
+- Exit differs, VSTM 10-15: live closed 2026-11-18 stop / replay closed 2026-11-05 next_earnings (next-earnings date known today)
+- Exit differs, XNCR 10-27: live closed 2026-11-09 next_earnings / replay closed 2026-11-06 next_earnings (next-earnings date known today)
+- Exit differs, REAL 11-02: live closed 2026-11-20 stop / replay closed 2026-11-12 next_earnings (next-earnings date known today)
+- Exit differs, NVRI 11-06: live open   / replay closed 2026-11-18 next_earnings (next-earnings date known today)
+
+#### N (run 46218128468): live 71, replay 75, both 70, replay only 5, live only 1, exits differ 0
+- Replay only, live run of 2026-10-30 failed (41178793179) (5): CVEO 10-30, FMC 10-30, GDYN 10-30, MEOH 10-30, REGN 10-30
+- Live only, the sleeve's rule fails on today's bars (1): RHI 10-23
+
+#### P (run 46218128468): live 253, replay 253, both 246, replay only 7, live only 7, exits differ 0
+- Replay only, scanned that night; did not trigger on the night's data (4): BNY 10-13, ADP 10-28, GM 11-16, WAB 11-16
+- Replay only, live run of 2026-10-30 failed (41178793179) (3): ASST 10-30, MSFT 10-30, ZS 10-30
+- Live only, replay book held the pair (4): MSFT 11-02, ZS 11-02, WAB 11-17, GM 11-18
+- Live only, no raw trigger on today's bars (3): INCY 10-13, LSCC 10-13, ONTO 10-13
+
+#### I (run 46215599553): live 59, replay 80, both 45, replay only 35, live only 14, exits differ 0
+- Replay only, insider data incomplete on the night (33): RAPP 10-23, STC 10-27, THRM 10-27, KYN 11-09, MDGL 11-09, ALNY 11-13, COHR 11-13, DKNG 11-13, DOX 11-13, EGBN 11-13, ENOV 11-13, FLG 11-13, HPP 11-13, MP 11-13, STVN 11-13, CAT 11-16, CTRI 11-16, KGS 11-16, STWD 11-16, ATEC 11-18, BLX 11-18, ANAB 11-19, CGON 11-19, CRC 11-19, CRMD 11-19, OBK 11-19, BFH 11-23, BHRB 11-23, SEI 11-23, UPST 11-23, ECVT 11-24, GNL 11-24, HOS 11-24
+- Replay only, live run of 2026-10-30 failed (41178793179) (1): HBAN 10-30
+- Replay only, live book held the pair (1): PAM 11-06
+- Live only, replay book held the pair (9): RAPP 10-26, STC 10-28, DOX 11-17, ENOV 11-17, MP 11-17, HPP 11-20, OBK 11-20, COHR 11-25, BHRB 11-27
+- Live only, no insider cluster on today's data (3): FUL 10-20, PDI 10-28, PAM 11-05
+- Live only, no raw trigger on today's bars (2): HEI 10-14, INBX 10-15

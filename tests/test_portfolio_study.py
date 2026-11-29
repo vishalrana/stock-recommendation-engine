@@ -396,6 +396,17 @@ class TestForm4(unittest.TestCase):
         acc = pd.Series([datetime(2015, 6, 30, 20, 0, 0), datetime(2015, 6, 30, 20, 0, 1), None])
         self.assertEqual(list(ps.known_from(fd, acc).dt.date), [date(2015, 6, 30), date(2015, 7, 1), date(2015, 6, 11)])
 
+    def test_failed_fetches_get_one_more_try(self):
+        calls = []
+
+        def fn(i):
+            calls.append(i)
+            return None if (i == 2 and calls.count(2) == 1) or i == 3 else i * 10
+
+        out = ps.with_retry_pass([1, 2, 3], fn, lambda r: r is None, "test", pause=0)
+        self.assertEqual(out, {1: 10, 2: 20, 3: None})
+        self.assertEqual(sorted(calls), [1, 2, 2, 3, 3])
+
     def test_jaccard(self):
         self.assertAlmostEqual(ps.jaccard({1, 2}, {2, 3}), 1 / 3)
         self.assertIsNone(ps.jaccard(set(), set()))

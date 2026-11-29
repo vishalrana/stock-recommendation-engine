@@ -239,6 +239,12 @@ def main() -> int:
                     help="write the swing-record correction plan (scripts/correct_swing_records.py) and stop: no writes")
     ap.add_argument("--review-report", default=None, metavar="PATH",
                     help="write the forward-test review's swing section (scripts/forward_test_review.py) and stop: no writes")
+    ap.add_argument("--replay-report", default=None, metavar="PATH",
+                    help="replay every sleeve from --replay-start to --replay-end and compare it with the live book "
+                         "(scripts/swing_replay_compare.py), then stop: no writes")
+    ap.add_argument("--replay-start", default="2026-10-13")
+    ap.add_argument("--replay-end", default=None, help="the last session; the bars must end on it")
+    ap.add_argument("--replay-nights", default=None, help="scripts/swing_replay_compare.py nights output")
     args = ap.parse_args()
 
     from scripts.research_signal_ic import SECTOR_TO_ETF
@@ -255,7 +261,7 @@ def main() -> int:
     session = live.latest_completed_session()
     logger.info("Latest completed NYSE session: %s; sleeve modes %s (research run %s)", session,
                 {s: c["status"] for s, c in cfg.items()}, prov.get("github_run_id"))
-    reads_only = bool(args.plan_corrections or args.review_report)
+    reads_only = bool(args.plan_corrections or args.review_report or args.replay_report)
     client = None if (args.dry_run and not reads_only) else client_or_none()   # a plan or review reads, never writes
     all_rows = fetch_rows(client, "swing_signals")
     open_rows = [r for r in all_rows if r["status"] == "open"]
@@ -374,6 +380,32 @@ def main() -> int:
         with open(args.review_report, "w", encoding="utf-8") as f:
             json.dump(native(rep), f, indent=1, default=str)
         logger.info("Forward-test review: swing section written to %s", args.review_report)
+        return 0
+
+    if args.replay_report:
+        from scripts.swing_replay_compare import compare_sleeve
+        if args.replay_end and last_bar.isoformat() != args.replay_end:
+            logger.error("Replay: the bars end on %s, not %s; the live book would not be comparable.", last_bar, args.replay_end)
+            return 1
+        night_map = json.load(open(args.replay_nights, encoding="utf-8")) if args.replay_nights else {}
+        rep = {"start": args.replay_start, "end": last_bar.isoformat(), "insider_complete": bool(health.get("insider_complete")),
+               "night_sessions": len(night_map), "sleeves": {}}
+        for sl in SLEEVES:
+            if sl == "I" and not health.get("insider_complete"):
+                rep["sleeves"][sl] = {"skipped": "insider data incomplete on this run: sleeve I not replayed"}
+                continue
+            c = ctx_sp if cfg[sl]["status"] == "LIVE-SP500" else ctx
+            res = run_book(c, sl, date.fromisoformat(args.replay_start), last_bar)
+            rep["sleeves"][sl] = compare_sleeve(c, sl, all_rows, res, args.replay_start, last_bar.isoformat(), night_map)
+        os.makedirs(os.path.dirname(os.path.abspath(args.replay_report)), exist_ok=True)
+        with open(args.replay_report, "w", encoding="utf-8") as f:
+            json.dump(native(rep), f, indent=1, default=str)
+        counts = {sl: {k: (len(v) if isinstance(v, list) else v) for k, v in x.items() if k != "replay_funnel"}
+                  for sl, x in rep["sleeves"].items()}
+        logger.info("Swing replay comparison (counts): %s", json.dumps(counts))
+        if os.environ.get("GITHUB_STEP_SUMMARY"):
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+                f.write("### Swing replay vs the live book (counts)\n\n```\n" + json.dumps(counts, indent=1) + "\n```\n")
         return 0
 
     # 4. Reconcile open signals

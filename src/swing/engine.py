@@ -441,6 +441,22 @@ def build_signal(ctx: SwingContext, sleeve: str, t: str, ts: pd.Timestamp, extra
     return None
 
 
+def raw_triggers(ctx: SwingContext, sleeve: str) -> List[Tuple[pd.Timestamp, str, Dict[str, Any]]]:
+    """A sleeve's raw triggers (session, ticker, extra) before G0 and the book: what run_book replays."""
+    if sleeve == "T":
+        return [(ts, t, {}) for ts, t in t_candidates(ctx)]
+    if sleeve == "P":
+        return [(ts, t, {}) for ts, t in p_candidates(ctx)]
+    if sleeve == "N":
+        return [(ts, t, {}) for ts, t in n_candidates(ctx)]
+    if sleeve == "E":
+        return [(e["t"], e["ticker"], e) for e in e_events(ctx) if e["t"] in ctx.sessions
+                and e["ear"] > 0 and (e.get("ear_pct") or 0) >= 0.80 and (e.get("avol_pct") or 0) >= 0.80]
+    if sleeve == "I":
+        return [(ts, t, {"D": D}) for ts, t, D in i_candidates(ctx)]
+    raise ValueError(sleeve)
+
+
 def g0_book_state(busy: Dict[str, date], sleeve: str, t: str, d: date):
     """G0's open-signal and cooldown inputs for (sleeve, t) at session d from run_book's busy map
     (ticker -> first session a new signal is allowed; date.max while a signal is open)."""
@@ -458,20 +474,7 @@ def run_book(ctx: SwingContext, sleeve: str, start: date, end: date, overlay_x1:
     sessions after the exit's execution.
     """
     funnel = defaultdict(int)
-    if sleeve == "T":
-        raw = [(ts, t, {}) for ts, t in t_candidates(ctx)]
-    elif sleeve == "P":
-        raw = [(ts, t, {}) for ts, t in p_candidates(ctx)]
-    elif sleeve == "N":
-        raw = [(ts, t, {}) for ts, t in n_candidates(ctx)]
-    elif sleeve == "E":
-        raw = [(e["t"], e["ticker"], e) for e in e_events(ctx) if e["t"] in ctx.sessions
-               and e["ear"] > 0 and (e.get("ear_pct") or 0) >= 0.80 and (e.get("avol_pct") or 0) >= 0.80]
-    elif sleeve == "I":
-        raw = [(ts, t, {"D": D}) for ts, t, D in i_candidates(ctx)]
-    else:
-        raise ValueError(sleeve)
-    raw = sorted((r for r in raw if start <= r[0].date() <= end), key=lambda r: (r[0], r[1]))
+    raw = sorted((r for r in raw_triggers(ctx, sleeve) if start <= r[0].date() <= end), key=lambda r: (r[0], r[1]))
     funnel["raw_triggers"] = len(raw)
     busy: Dict[str, date] = dict(open_until or {})            # ticker -> first session a new signal is allowed
     by_issuer = ({t: g.to_dict("records") for t, g in ctx.insider.groupby("ticker")}

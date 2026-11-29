@@ -140,6 +140,23 @@ SEC_SUBMISSIONS_DIR = os.path.join(SEC_FACTS_DIR, "submissions")
 SEC_FILINGS_TTL_HOURS = 72      # refetch filings older than this (the window's last days need fresh 8-Ks)
 SEC_HISTORY_START = date(2021, 1, 1)
 
+# Quality study (docs/quality-study.md, pre-registered 2026-11-29; --block). Each block is its own run with
+# an empty book, on the swing holdout's long histories (scripts/build_long_history.py), with two years of
+# warm-up before the first signal and later bars for the exits of ideas still open at the block's end.
+STUDY_BLOCKS: Dict[str, Tuple[str, str]] = {
+    "B1": ("2008-01-02", "2012-12-31"), "B2": ("2013-01-02", "2017-12-29"), "B3": ("2018-01-02", "2022-09-30")}
+STUDY_WARMUP_DAYS = 731                # warm-up from 2006 for B1
+STUDY_EXIT_DAYS = 120                  # holds are at most 25 sessions
+STUDY_SEC_SINCE = date(2007, 1, 1)
+STUDY_SEC_END = date(2023, 3, 31)      # one rights-offering search window for every block
+STUDY_EVIDENCE_RUN_ID = "39384088732"  # scoring evidence frozen for the forward test
+LONG_HISTORY_DIR = os.path.join(PROJECT_ROOT, "data", "backtest_history_long")
+# Q0 is the production book. Q1 and Q2 filter setups, each in its own book; Q3 re-times Q0's ideas.
+STUDY_FILTERS: Dict[str, Any] = {"no_trend_following": lambda s: s != "Trend Following",
+                                 "pead_only": lambda s: s == "Post-Earnings Drift"}
+STUDY_VARIANTS = ("no_trend_following", "pead_only", "best_idea_of_week")
+STUDY_VERSIONS = {"production": "Q0", "no_trend_following": "Q1", "pead_only": "Q2", "best_idea_of_week": "Q3"}
+
 # Trade-hygiene variants (Phase 2, rule R1): production settings plus issuance filters
 # (src/trade_hygiene.py). They need the SEC calendar and filings.
 HYGIENE_VARIANTS: Dict[str, Tuple[str, ...]] = {
@@ -333,6 +350,68 @@ def momentum_rank_book(stock_frames: Dict[str, pd.DataFrame], c6pct: pd.DataFram
     return trades, censored, dict(funnel)
 
 
+def best_idea_of_week(issued: List[Dict[str, Any]], frames: Dict[str, pd.DataFrame], sessions: Sequence[pd.Timestamp],
+                      reject, outcome_fn, hold_fn, policy: str) -> Tuple[List[Dict[str, Any]], int, Dict[str, int]]:
+    """
+    Q3 (docs/quality-study.md): after each week's last session, the one idea Q0 issued that week with the
+    highest score (ties: the earlier signal session, then ticker A-Z), entered at the next session's open
+    with its original stop and targets. Skipped when the earnings or event-lock check fails for the new
+    entry (reject(ticker, d, sig, loc) -> rule or None, decided at the week's last session) or when that
+    open is at or below the stop or at or above the first target. The hold counts from the new fill.
+    """
+    last: Dict[Tuple[int, int], pd.Timestamp] = {}
+    for d in sorted(sessions):
+        last[tuple(d.isocalendar()[:2])] = d
+    weeks: Dict[Tuple[int, int], List[Dict[str, Any]]] = defaultdict(list)
+    for s in issued:
+        weeks[tuple(pd.Timestamp(s["signal_date"]).isocalendar()[:2])].append(s)
+    trades, censored, funnel = [], 0, defaultdict(int)
+    for wk in sorted(weeks):
+        pick = min(weeks[wk], key=lambda s: (-float(s["composite_score"]), s["signal_date"], s["ticker"]))
+        funnel["weeks_with_ideas"] += 1
+        d, f = last.get(wk), frames[pick["ticker"]]
+        if d is None or d not in f.index:
+            funnel["no_bar_on_selection_day"] += 1
+            continue
+        loc = f.index.get_loc(d)
+        close, atr = float(f["CLOSE"].iat[loc]), float(f["ATR_14"].iat[loc])
+        stop, t1 = float(pick["stop_loss"]), float(pick["target_1"])
+        rule = reject(pick["ticker"], d, dict(pick, entry_price=close, atr_14=atr), loc)
+        if rule:
+            funnel[f"{rule}_blocked"] += 1
+            continue
+        fill = float(f["OPEN"].iat[loc + 1]) if loc + 1 < len(f) else float("nan")
+        if np.isfinite(fill) and fill <= stop:
+            funnel["open_at_or_below_stop"] += 1
+            continue
+        if np.isfinite(fill) and fill >= t1:
+            funnel["open_at_or_above_target_1"] += 1
+            continue
+        funnel["issued"] += 1
+        res = (outcome_fn(f.iloc[loc + 1:], fill, stop, pick["target_1"], pick.get("target_2"), pick.get("target_3"),
+                          max_holding_days=hold_fn(pick["strategy"]) or 20, ambiguity_policy=policy)
+               if np.isfinite(fill) and fill > 0 else None)
+        if res is None:
+            censored += 1
+            continue
+        raw = float(res["realized_return_pct"])
+        trades.append({
+            "signal_date": d.date().isoformat(), "fill_date": f.index[loc + 1].date().isoformat(),
+            "exit_date": res["outcome_date"], "ticker": pick["ticker"], "strategy": pick["strategy"],
+            "regime": pick.get("regime"), "composite_score": pick["composite_score"], "entry_signal_close": close,
+            "fill_price": round(fill, 4), "stop_loss": stop, "stop_pct": round((close - stop) / close * 100, 2),
+            "target_1": pick["target_1"], "target_2": pick.get("target_2"), "target_3": pick.get("target_3"),
+            "has_t2": pick.get("target_2") is not None, "has_t3": pick.get("target_3") is not None,
+            "reach_prob_source": pick.get("reach_prob_source"), "atr_14": round(atr, 6),
+            "outcome": res["outcome"], "exit_reason": res["exit_reason"], "exit_price": round(float(res["exit_price"]), 4),
+            "holding_days": res["holding_days"], "raw_return_pct": round(raw, 4),
+            "net_return_pct": round(raw - 2.0 * TRANSACTION_COST_PCT_PER_SIDE, 4),
+            "adv20_usd": round(float((f["CLOSE"].iloc[max(0, loc - 19): loc + 1] * f["VOLUME"].iloc[max(0, loc - 19): loc + 1]).mean()), 0),
+            "original_signal_date": pick["signal_date"],
+        })
+    return trades, censored, dict(funnel)
+
+
 def production_hygiene_rules() -> Tuple[str, ...]:
     """
     Hygiene rules in production (src/quant_config.py switches), in the order the live scan applies
@@ -436,13 +515,13 @@ def production_universe() -> Tuple[List[str], List[str]]:
     return stocks, etfs
 
 
-def load_sec_events(tickers: List[str], end: date) -> Optional[Dict[str, Any]]:
+def load_sec_events(tickers: List[str], end: date, since: date = SEC_HISTORY_START) -> Optional[Dict[str, Any]]:
     """
-    SEC filings per ticker (earnings events, deal filings) and rights-offering hits, cached under
-    data/backtest_history/sec/submissions. None when SEC access is not configured.
+    SEC filings per ticker (earnings events, deal filings) since `since` and rights-offering hits from
+    `since` to `end`, cached under data/backtest_history/sec/submissions. None when SEC access is not configured.
     """
     from src.providers.context.sec_filings import SecFilingsProvider, earnings_events, rights_days_for
-    prov = SecFilingsProvider(cache_dir=SEC_SUBMISSIONS_DIR, ttl_hours=SEC_FILINGS_TTL_HOURS, since=SEC_HISTORY_START)
+    prov = SecFilingsProvider(cache_dir=SEC_SUBMISSIONS_DIR, ttl_hours=SEC_FILINGS_TTL_HOURS, since=since)
     if not prov.available:
         logger.warning("SEC_USER_AGENT not set: no earnings calendar or event filings for this run.")
         return None
@@ -456,7 +535,7 @@ def load_sec_events(tickers: List[str], end: date) -> Optional[Dict[str, Any]]:
             filings[t] = f
             if i % 500 == 0:
                 logger.info("SEC filings %d/%d (%s, %.0fs)", i, len(tickers), prov.stats, time.time() - t0)
-    rights = prov.rights_offering_days(SEC_HISTORY_START, end)
+    rights = prov.rights_offering_days(since, end)
     if rights is None:
         logger.warning("SEC full-text search unavailable: rights offerings are not part of the event lock.")
     events = {t: earnings_events(f) for t, f in filings.items() if f is not None}
@@ -504,8 +583,10 @@ def truncate_unadjusted_splits(raw: Dict[str, pd.DataFrame]) -> Tuple[Dict[str, 
     return out, cut
 
 
-def load_history(tickers: List[str], refresh: bool = False) -> Dict[str, pd.DataFrame]:
-    """Daily adjusted OHLCV per ticker, downloaded once and stored under data/backtest_history/."""
+def load_history(tickers: List[str], refresh: bool = False, start: Optional[str] = None,
+                 end: Optional[str] = None) -> Dict[str, pd.DataFrame]:
+    """Daily adjusted OHLCV per ticker, downloaded once and stored under data/backtest_history/.
+    start/end (end exclusive) replace the default 5-year period, e.g. to rebuild an earlier run's window."""
     import yfinance as yf
     os.makedirs(BACKTEST_DATA_DIR, exist_ok=True)
     out: Dict[str, pd.DataFrame] = {}
@@ -516,11 +597,11 @@ def load_history(tickers: List[str], refresh: bool = False) -> Dict[str, pd.Data
             out[t] = pd.read_parquet(path)
         else:
             missing.append(t)
+    window = {"start": start, "end": end} if start else {"period": HISTORY_PERIOD}
     for i in range(0, len(missing), 100):
         chunk = missing[i:i + 100]
-        logger.info("Downloading %s history for %d tickers (%d/%d)...", HISTORY_PERIOD, len(chunk), i + len(chunk), len(missing))
-        raw = yf.download(chunk, period=HISTORY_PERIOD, group_by="ticker", auto_adjust=True, actions=True,
-                          progress=False, threads=True)
+        logger.info("Downloading %s history for %d tickers (%d/%d)...", window, len(chunk), i + len(chunk), len(missing))
+        raw = yf.download(chunk, group_by="ticker", auto_adjust=True, actions=True, progress=False, threads=True, **window)
         for t in chunk:
             try:
                 df = raw[t] if isinstance(raw.columns, pd.MultiIndex) else raw
@@ -548,15 +629,61 @@ def load_history(tickers: List[str], refresh: bool = False) -> Dict[str, pd.Data
     return {t: df[df.index < today_ny] for t, df in out.items()}
 
 
+def load_long_history(tickers: List[str], start: str, end: str, directory: str = LONG_HISTORY_DIR) -> Dict[str, pd.DataFrame]:
+    """
+    Study histories (--block): bars from start to end (inclusive) of the files scripts/build_long_history.py
+    writes. OPEN..CLOSE are its total-return prices, which load_history's auto-adjusted download also gives.
+    The liquidity rule reads actual prices, as the live scan does: UNADJ_CLOSE (the traded close) for the
+    $5 floor and NOMINAL_CLOSE (split-adjusted only) for dollar volume. Over 2008-2022 the adjusted close
+    sits far below the traded price (AAPL in 2008: about $4 against about $150).
+    """
+    from src.research.survivorship import yahoo_symbol
+    out: Dict[str, pd.DataFrame] = {}
+    for t in tickers:
+        path = os.path.join(directory, f"{yahoo_symbol(t)}.parquet")
+        if not os.path.exists(path):
+            continue
+        df = pd.read_parquet(path)
+        df = df[(df.index >= pd.Timestamp(start)) & (df.index <= pd.Timestamp(end))]
+        if df.empty:
+            continue
+        out[t] = pd.DataFrame({"OPEN": df["TR_OPEN"], "HIGH": df["TR_HIGH"], "LOW": df["TR_LOW"], "CLOSE": df["TR_CLOSE"],
+                               "VOLUME": df["VOLUME"], "SPLIT": df["SPLIT"], "NOMINAL_CLOSE": df["CLOSE"],
+                               "UNADJ_CLOSE": df["UNADJ_CLOSE"]}, index=df.index).astype(float)
+    return out
+
+
+def prefetch_study_data(limit: Optional[int] = None) -> Dict[str, Any]:
+    """The study's data job (--study-data): long histories from 2006 for today's production universe, the
+    sector ETFs, SPY and ^VIX (scripts/build_long_history.py), then SEC filings from 2007 for every stock
+    with a history, so each block run reads them from the cache."""
+    from scripts.build_long_history import build_long_history
+    from src.research.survivorship import yahoo_symbol
+    stocks, etfs = production_universe()
+    if limit:
+        stocks = stocks[:limit]
+    ok, failed = build_long_history(tickers=[yahoo_symbol(t) for t in stocks + etfs] + ["SPY", "^VIX"], start_date="2006-01-01")
+    have = [t for t in stocks if os.path.exists(os.path.join(LONG_HISTORY_DIR, f"{yahoo_symbol(t)}.parquet"))]
+    sec = load_sec_events(sorted(have), STUDY_SEC_END, since=STUDY_SEC_SINCE)
+    out = {"universe_stocks": len(stocks), "etfs": len(etfs), "downloaded": ok, "failed": failed,
+           "stocks_with_history": len(have), "sec": sec["stats"] if sec else None}
+    logger.info("Study data: %s", out)
+    if sec is None or sec["stats"].get("sec_degraded"):
+        raise RuntimeError("SEC filings unavailable: the study's earnings and event-lock rules cannot be applied.")
+    return out
+
+
 def prepare_frame(df: pd.DataFrame) -> pd.DataFrame:
     """Production preprocessing: drop bars with missing OHLC, causal indicators, point-in-time liquidity."""
     df = df.dropna(subset=["HIGH", "LOW", "CLOSE"]).sort_index()
     df = df[~df.index.duplicated(keep="last")]
     ind = calculate_indicators(df)
-    dollar_vol = (ind["CLOSE"] * ind["VOLUME"]).rolling(US_UNIVERSE_DOLLAR_VOLUME_WINDOW).mean()
+    price = ind["UNADJ_CLOSE"] if "UNADJ_CLOSE" in ind.columns else ind["CLOSE"]   # long histories: actual prices
+    dv_close = ind["NOMINAL_CLOSE"] if "NOMINAL_CLOSE" in ind.columns else ind["CLOSE"]
+    dollar_vol = (dv_close * ind["VOLUME"]).rolling(US_UNIVERSE_DOLLAR_VOLUME_WINDOW).mean()
     ind["_LIQUID"] = (
         (np.arange(len(ind)) + 1 >= US_UNIVERSE_MIN_HISTORY_DAYS)
-        & (ind["CLOSE"] >= US_UNIVERSE_MIN_PRICE)
+        & (price >= US_UNIVERSE_MIN_PRICE)
         & (dollar_vol >= US_UNIVERSE_MIN_DOLLAR_VOLUME)
     )
     return ind
@@ -827,11 +954,12 @@ def point_in_time_betas(frames: Dict[str, pd.DataFrame], spy: pd.DataFrame) -> D
     return betas
 
 
-def block_bootstrap_ci(values: np.ndarray, clusters: np.ndarray, stat, n_boot: int = BOOTSTRAP_SAMPLES, seed: int = 7):
-    """95% CI of stat(values) resampling whole clusters (signal months) with replacement."""
+def block_bootstrap_stats(values: np.ndarray, clusters: np.ndarray, stat, n_boot: int = BOOTSTRAP_SAMPLES,
+                          seed: int = 7) -> Optional[np.ndarray]:
+    """stat(values) over n_boot resamples of whole clusters (signal months) with replacement; None below 2 clusters."""
     uniq = np.unique(clusters)
     if len(uniq) < 2:
-        return None, None
+        return None
     groups = [values[clusters == c] for c in uniq]
     rng = np.random.default_rng(seed)
     stats = []
@@ -840,8 +968,22 @@ def block_bootstrap_ci(values: np.ndarray, clusters: np.ndarray, stat, n_boot: i
         sample = np.concatenate([groups[i] for i in pick])
         if len(sample):
             stats.append(stat(sample))
+    return np.asarray(stats)
+
+
+def block_bootstrap_ci(values: np.ndarray, clusters: np.ndarray, stat, n_boot: int = BOOTSTRAP_SAMPLES, seed: int = 7):
+    """95% CI of stat(values) resampling whole clusters (signal months) with replacement."""
+    stats = block_bootstrap_stats(values, clusters, stat, n_boot, seed)
+    if stats is None:
+        return None, None
     lo, hi = np.percentile(stats, [2.5, 97.5])
     return float(lo), float(hi)
+
+
+def block_bootstrap_p_gt0(values, clusters, n_boot: int = BOOTSTRAP_SAMPLES, seed: int = 7) -> Optional[float]:
+    """One-sided p of mean > 0 from the resamples block_bootstrap_ci uses: (#{means <= 0} + 1) / (n + 1)."""
+    stats = block_bootstrap_stats(np.asarray(values, dtype=float), np.asarray(clusters), np.mean, n_boot, seed)
+    return None if stats is None else float((np.sum(stats <= 0) + 1) / (len(stats) + 1))
 
 
 def left_tail(trades: List[Dict[str, Any]], events: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -974,17 +1116,102 @@ def edge_verdict(stats: Dict[str, Any], ci_key: str = "net_expectancy_ci95_block
     return "NO_EDGE_DETECTED_CI_INCLUDES_ZERO"
 
 
+def write_study_outputs(study, settings_list, books, book_extras, eval_dates, bar_dates, candidates, funnel_by_date,
+                        sec_events, session_cal, metadata, limit) -> Dict[str, Any]:
+    """
+    outputs/quality_<block>.json (per version: issued and closed ideas, ideas a month, the stats, the one-sided
+    p of mean > 0, the mean at 20 bps per side, the placebo, cost scenarios, left tail, funnel; data coverage
+    by year) and outputs/quality_<block>_trades.csv (every version's ideas, with per-idea placebo medians).
+    scripts/quality_study.py pools the three blocks and applies the pass rule.
+    """
+    from jobs.strategies.sector_rotation import SECTOR_ETFS
+    from src.pipeline_steps import holding_days_for
+    from src.research.survivorship import survivorship_gauge
+    from src.trade_hygiene import earnings_gate
+    block = study["block"]
+    months = len({d.strftime("%Y-%m") for d in eval_dates})
+    versions: Dict[str, Any] = {}
+    for settings in settings_list:
+        b, extra = books[settings.name], book_extras[settings.name]
+        bt = b["trades"]
+        rows = [t for t in bt if t.get("beta_adjusted_pct") is not None]
+        ba = [t["beta_adjusted_pct"] for t in rows]
+        issued = b["funnel"].get("issued", len(bt) + b["censored"])
+        versions[STUDY_VERSIONS.get(settings.name, settings.name)] = {
+            "book": settings.name, "issued": issued, "closed": len(bt), "censored": b["censored"],
+            "ideas_a_month": round(issued / months, 3) if months else None,
+            "stats": compile_stats(bt),
+            "p_gt0_one_sided": block_bootstrap_p_gt0(ba, [t["signal_date"][:7] for t in rows]) if ba else None,
+            "mean_beta_adjusted_pct_20bps": round(float(np.mean(ba)) - 2 * (0.20 - TRANSACTION_COST_PCT_PER_SIDE), 4) if ba else None,
+            "placebo": extra.get("placebo"), "cost_scenarios": extra["cost_scenarios"],
+            "left_tail": left_tail(bt, sec_events), "funnel": dict(b["funnel"]),
+        }
+    # Data coverage by signal year: stocks with prices, raw stock setups whose earnings date the production
+    # gate knows (earnings_gate at the setup), unknown-date rejections in Q0, the survivorship gauge
+    stock_years: Dict[int, int] = defaultdict(int)
+    for t, idx in bar_dates.items():
+        if t not in SECTOR_ETFS:
+            for y in set(pd.DatetimeIndex(idx).year):
+                stock_years[int(y)] += 1
+    setups: Dict[int, List[int]] = defaultdict(lambda: [0, 0])
+    unavailable = (sec_events or {}).get("unavailable", {})
+    for c in candidates:
+        t = c["ticker"].upper()
+        if t in SECTOR_ETFS or not c.get("_cs63", True):
+            continue
+        gate, _ = earnings_gate(c["strategy"], False, c["_date"].date(), (sec_events or {}).get("events", {}).get(t),
+                                session_cal, holding_days_for(c["strategy"]) or 20, unavailable_cause=unavailable.get(t))
+        s = setups[c["_date"].year]
+        s[0] += 1
+        s[1] += gate not in ("earnings_unknown", "earnings_sec_unavailable")
+    unknown: Dict[int, Dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    for row in funnel_by_date:
+        for k in ("earnings_unknown_blocked", "earnings_sec_unavailable_blocked"):
+            unknown[int(row["date"][:4])][k] += int(row.get(k, 0) or 0)
+    coverage = {}
+    for y in sorted({d.year for d in eval_dates}):
+        try:
+            g = survivorship_gauge(bar_dates, [d for d in eval_dates if d.year == y])
+        except Exception as e:  # reference file missing or unreadable: report, never guess
+            g = {"missing_share_pct": None, "error": str(e)}
+        n, k = setups[y]
+        coverage[str(y)] = {"stocks_with_prices": stock_years.get(y, 0), "stock_setups": n,
+                            "setups_with_known_earnings_date_pct": round(100.0 * k / n, 2) if n else None,
+                            "unknown_date_rejections": dict(unknown[y]),
+                            "survivorship_missing_member_days_pct": g.get("missing_share_pct"),
+                            "sp500_members_never_seen": g.get("members_never_seen")}
+    from src.research.trials import git_sha
+    doc = {"metadata": dict(study, smoke=bool(limit), limit=limit, git_sha=git_sha(), run_id=os.environ.get("GITHUB_RUN_ID"),
+                            generated_at=metadata["generated_at"], evaluation_window=metadata["evaluation_window"],
+                            evaluation_sessions=metadata["evaluation_sessions"], signal_months=months,
+                            universe=metadata["universe"], transaction_cost_pct_per_side=TRANSACTION_COST_PCT_PER_SIDE,
+                            sec_calendar=(sec_events or {}).get("stats"), limitations=metadata["limitations"]),
+           "versions": versions, "coverage_by_year": coverage}
+    os.makedirs(OUTPUTS_DIR, exist_ok=True)
+    with open(os.path.join(OUTPUTS_DIR, f"quality_{block}.json"), "w", encoding="utf-8") as f:
+        json.dump(doc, f, indent=2, default=str)
+    pd.DataFrame([dict(t, version=STUDY_VERSIONS.get(s.name, s.name), block=block)
+                  for s in settings_list for t in books[s.name]["trades"]]).to_csv(
+        os.path.join(OUTPUTS_DIR, f"quality_{block}_trades.csv"), index=False)
+    logger.info("Quality study %s: %s", block, {v: (x["issued"], x["stats"].get("mean_beta_adjusted_pct")) for v, x in versions.items()})
+    return doc
+
+
 # ----------------------------------------------------------------------------
 # Main
 # ----------------------------------------------------------------------------
 def run(refresh_data: bool = False, workers: int = 4, limit: Optional[int] = None, write_outputs: bool = True,
         variants: Optional[List[str]] = None, universe: str = "cache_start", phase1_only: bool = False,
         placebo: Optional[int] = None, trial_phase: str = "adhoc", record_trials: bool = True,
-        replay_session: Optional[str] = None, replay_active: Sequence[str] = ()) -> Dict[str, Any]:
+        replay_session: Optional[str] = None, replay_active: Sequence[str] = (), block: Optional[str] = None) -> Dict[str, Any]:
     """
     replay_session (parity test, scripts/parity_replay.py): evaluate only that session with the
     production settings, the adopted evidence file (as the live scan) and the live scan's open ideas
     (replay_active) as the book, and write every candidate's stage to outputs/parity_replay_<date>_harness.csv.
+
+    block (quality study, docs/quality-study.md): signals in STUDY_BLOCKS[block] only, on the long histories,
+    scored with the adopted evidence file (frozen at run 39384088732, as the live scan scores), with the live
+    VIX override and SEC filings from 2007; writes outputs/quality_<block>.json and _trades.csv.
     """
     t0 = time.time()
     from jobs.strategies.sector_rotation import SECTOR_ETFS
@@ -1008,7 +1235,17 @@ def run(refresh_data: bool = False, workers: int = 4, limit: Optional[int] = Non
     suffix = "_production_universe" if universe == "production" else ""
     if limit:
         stocks = stocks[:limit]  # smoke-test mode only
-    raw = load_history(stocks + etfs + ["SPY"], refresh=refresh_data)
+    study: Optional[Dict[str, Any]] = None
+    if block:
+        if universe != "production" or replay_session:
+            raise RuntimeError("The quality study runs on the production universe and never in a replay.")
+        first, last = STUDY_BLOCKS[block]
+        study = {"block": block, "signals": [first, last],
+                 "data": [(pd.Timestamp(first) - pd.Timedelta(days=STUDY_WARMUP_DAYS)).date().isoformat(),
+                          (pd.Timestamp(last) + pd.Timedelta(days=STUDY_EXIT_DAYS)).date().isoformat()]}
+        raw = load_long_history(stocks + etfs + ["SPY"], *study["data"])
+    else:
+        raw = load_history(stocks + etfs + ["SPY"], refresh=refresh_data)
     if "SPY" not in raw:
         raise RuntimeError("SPY history unavailable; cannot apply the production regime rule.")
     raw, split_truncated = truncate_unadjusted_splits(raw)
@@ -1022,6 +1259,18 @@ def run(refresh_data: bool = False, workers: int = 4, limit: Optional[int] = Non
         for d, c, m in zip(spy.index, spy["CLOSE"], spy_dma200)
         if np.isfinite(m)
     }
+    if study:
+        # The live scan's VIX override (jobs/generate_signals.apply_vix_override): a VIX close above 40 forces
+        # the bear regime, whose strategies are the override's (Mean Reversion, PEAD). Then the signal window.
+        from jobs.generate_signals import VIX_EMERGENCY_THRESHOLD
+        vix = load_long_history(["^VIX"], *study["data"]).get("^VIX")
+        if vix is None:
+            raise RuntimeError("No ^VIX history in the long histories: the live VIX override cannot be applied.")
+        over = set(vix.index[vix["NOMINAL_CLOSE"] > VIX_EMERGENCY_THRESHOLD])
+        lo, hi = pd.Timestamp(study["signals"][0]), pd.Timestamp(study["signals"][1])
+        date_regimes = {d: ("bear" if d in over else r) for d, r in date_regimes.items() if lo <= d <= hi}
+        study["vix_override_sessions"] = sorted(d.date().isoformat() for d in date_regimes if d in over)
+        study["vix_sessions_missing"] = sum(1 for d in date_regimes if d not in vix.index)
 
     bar_dates = {t: df.dropna(subset=["CLOSE"]).index for t, df in raw.items() if t != "SPY"}
     # Cross-Sectional Momentum screen: the live scan's definition and ranking universe (every stock
@@ -1061,7 +1310,10 @@ def run(refresh_data: bool = False, workers: int = 4, limit: Optional[int] = Non
                 {t: len(v) for t, v in sorted(csc6.items())}).encode()).hexdigest()[:12]
 
     eval_dates = sorted(d for d in date_regimes if d >= spy.index[min(len(spy) - 1, WARMUP_BARS)])
-    sec_events = load_sec_events(sorted(stock_frames), spy.index[-1].date())
+    sec_events = (load_sec_events(sorted(stock_frames), STUDY_SEC_END, since=STUDY_SEC_SINCE) if study
+                  else load_sec_events(sorted(stock_frames), spy.index[-1].date()))
+    if study:
+        phase1_extra += f"|study:{block}:vix{len(study['vix_override_sessions'])}"
     hygiene_requested = [v for v in (variants or []) if v in HYGIENE_VARIANTS] + list(production_hygiene_rules())
     if hygiene_requested and sec_events is None:
         raise RuntimeError(f"Variants {hygiene_requested} need the SEC calendar and filings (set SEC_USER_AGENT).")
@@ -1121,7 +1373,7 @@ def run(refresh_data: bool = False, workers: int = 4, limit: Optional[int] = Non
         if v in VARIANT_PRESETS:
             settings_list.append(replace(production, name=v, **VARIANT_PRESETS[v]))
         elif (v in HYGIENE_VARIANTS or v in PATTERN_VARIANTS or v in PHASE4_VARIANTS or v in RULE_OFF_VARIANTS
-              or v in UNKNOWN_EARNINGS_VARIANTS):
+              or v in UNKNOWN_EARNINGS_VARIANTS or v in STUDY_VARIANTS):
             settings_list.append(replace(production, name=v))
         else:
             settings_list.append(replace(production, name=v))
@@ -1160,6 +1412,14 @@ def run(refresh_data: bool = False, workers: int = 4, limit: Optional[int] = Non
         from src.strategy_evidence import load_strategy_evidence
         decisions, live_evidence = [], load_strategy_evidence()
         books[production.name]["active_until"].update({t.upper(): pd.Timestamp.max for t in replay_active})
+    if study:  # scored as the live scan scores: the adopted evidence file, frozen for the forward test
+        from src.strategy_evidence import EVIDENCE_PATH, load_strategy_evidence
+        with open(EVIDENCE_PATH, "r", encoding="utf-8") as f:
+            adopted = (json.load(f).get("metadata") or {}).get("adopted_from") or {}
+        if str(adopted.get("run_id")) != STUDY_EVIDENCE_RUN_ID:
+            raise RuntimeError(f"{EVIDENCE_PATH} is not the evidence of run {STUDY_EVIDENCE_RUN_ID} ({adopted.get('run_id')}).")
+        live_evidence = load_strategy_evidence()
+        study["evidence"] = {"path": os.path.relpath(EVIDENCE_PATH, PROJECT_ROOT), "adopted_from_run_id": adopted.get("run_id")}
 
     def _note(settings, sig, stage, reason=""):
         if decisions is not None and settings.name == production.name:
@@ -1205,10 +1465,12 @@ def run(refresh_data: bool = False, workers: int = 4, limit: Optional[int] = Non
             active_until, funnel = book["active_until"], book["funnel"]
             scored = []
             flt = candidate_filters.get(settings.name)
-            if settings.name == "momentum_rank_book":
+            if settings.name in ("momentum_rank_book", "best_idea_of_week"):
                 continue  # built separately after the replay
             for base in day:
                 if flt and base["strategy"] == flt[0] and (flt[1] is None or not flt[1](base, frames[base["ticker"].upper()])):
+                    continue
+                if settings.name in STUDY_FILTERS and not STUDY_FILTERS[settings.name](base["strategy"]):
                     continue
                 if base["strategy"] == "Cross-Sectional Momentum":
                     if not base.get("_csc6" if settings.name == "cs_mom_12_1" else "_cs63", True):
@@ -1315,6 +1577,11 @@ def run(refresh_data: bool = False, workers: int = 4, limit: Optional[int] = Non
                 issued_today.add(ticker)
                 funnel["issued"] += 1
                 _note(settings, sig, "issued")
+                if settings.name == production.name and "best_idea_of_week" in books:   # Q3 picks from these
+                    rec = dict(res) if res is not None else {k: sig.get(k) for k in (
+                        "strategy", "regime", "stop_loss", "target_1", "target_2", "target_3", "reach_prob_source")}
+                    book.setdefault("issued_ideas", []).append(dict(rec, ticker=ticker, signal_date=d_str,
+                                                                    composite_score=round(score, 2)))
                 if status == "censored":
                     book["censored"] += 1
                     active_until[ticker] = pd.Timestamp.max
@@ -1356,6 +1623,22 @@ def run(refresh_data: bool = False, workers: int = 4, limit: Optional[int] = Non
         books["momentum_rank_book"].update({"trades": mrb_trades, "censored": mrb_censored})
         books["momentum_rank_book"]["funnel"].update(mrb_funnel)
         logger.info("Momentum rank book: %d trades (%d censored)", len(mrb_trades), mrb_censored)
+
+    if "best_idea_of_week" in books:
+        def _q3_reject(t, d, sig, loc):
+            # The production earnings and event-lock checks for the delayed entry, decided at the week's last session
+            rules = tuple(r for r in prod_rules if r in ("earnings", "event_lock"))
+            if "event_lock" in rules and t not in pins:
+                pins[t] = price_pin(frames[t]["CLOSE"]).to_numpy()
+            rule, _, _ = hygiene_rejection(rules, sig, t, d, t in SECTOR_ETFS, sec_events, session_cal,
+                                           holding_days_for(sig["strategy"]) or 20, bool(pins[t][loc]) if t in pins else None)
+            return rule
+        q3, q3_censored, q3_funnel = best_idea_of_week(
+            books[production.name].get("issued_ideas", []), frames, list(spy.index), _q3_reject,
+            evaluate_signal_outcome, holding_days_for, SAME_DAY_AMBIGUITY_POLICY)
+        books["best_idea_of_week"].update({"trades": q3, "censored": q3_censored})
+        books["best_idea_of_week"]["funnel"].update(q3_funnel)
+        logger.info("Best idea of the week: %d trades (%d censored), %s", len(q3), q3_censored, q3_funnel)
 
     prod_book = books[production.name]
     trades, censored, funnel = prod_book["trades"], prod_book["censored"], prod_book["funnel"]
@@ -1433,7 +1716,8 @@ def run(refresh_data: bool = False, workers: int = 4, limit: Optional[int] = Non
         "universe": (f"{len(stocks)} stocks from today's production security master ({universe_date}) + {len(etfs)} sector ETFs; "
                      if universe == "production" else
                      f"{len(stocks)} stocks + {len(etfs)} sector ETFs present on the first cache date ({universe_date}); ")
-                    + f"{len(missing_stocks)} stocks had no downloadable history (likely delisted)",
+                    + (f"{len(missing_stocks)} stocks had no bars in the block's data window {study['data']}" if study else
+                       f"{len(missing_stocks)} stocks had no downloadable history (likely delisted)"),
         "transaction_cost_pct_per_side": TRANSACTION_COST_PCT_PER_SIDE,
         "execution": "Fill at next bar open; STOP_FIRST; ratcheted stops; gap fills at open; expiry at strategy hold_days",
         "split": {"early_period_before": split_date, "late_period_from": LATE_FROM,
@@ -1460,7 +1744,8 @@ def run(refresh_data: bool = False, workers: int = 4, limit: Optional[int] = Non
              if sec_events is not None else
              "No earnings calendar (SEC_USER_AGENT not set): earnings blackout not applied; PEAD cannot fire."),
             "No historical context data: context excluded from scores (weights renormalized).",
-            "No VIX history: VIX>40 override not applied.",
+            (f"VIX>40 override applied as live (^VIX closes): {len(study['vix_override_sessions'])} sessions forced bear."
+             if study else "No VIX history: VIX>40 override not applied."),
             "Strategy thresholds were hand-tuned beforehand; the late period is not a clean out-of-sample test of them.",
             "Confidence intervals use a signal-month block bootstrap; trades are not independent.",
         ],
@@ -1509,7 +1794,7 @@ def run(refresh_data: bool = False, workers: int = 4, limit: Optional[int] = Non
         if placebo_engine is not None:
             tp = time.time()
             extra["placebo"] = placebo_engine.evaluate_book(
-                b_trades, lambda t: float(t.get("atr_14") or 0.0), n_placebo, _ci)
+                b_trades, lambda t: float(t.get("atr_14") or 0.0), n_placebo, _ci, annotate=study is not None)
             logger.info("Placebo (%d draws) for %s: %s (%.0fs)", n_placebo, settings.name,
                         {k: extra["placebo"].get(k) for k in ("placebo_percentile", "paired_diff_vs_placebo_median",
                                                               "paired_diff_ci95")}, time.time() - tp)
@@ -1587,14 +1872,16 @@ def run(refresh_data: bool = False, workers: int = 4, limit: Optional[int] = Non
             lt = compile_stats([t for t in b_trades if t["signal_date"] >= LATE_FROM])
             extra = book_extras[settings.name]
             record_trial(
-                name=settings.name, phase=trial_phase,
+                name=f"{STUDY_VERSIONS.get(settings.name, settings.name)}-{block}" if study else settings.name, phase=trial_phase,
                 params={"momentum_model": settings.momentum_model, "entry_location_mode": settings.entry_location_mode,
                         "context_components": list(settings.context_components),
                         "candidate_filter": settings.name if settings.name in candidate_filters else None,
                         "hygiene_rules": [r for r in dict.fromkeys(production_hygiene_rules() + HYGIENE_VARIANTS.get(settings.name, ()))
                                           if r not in RULE_OFF_VARIANTS.get(settings.name, ())],
                         "reject_unknown_earnings": settings.name not in UNKNOWN_EARNINGS_VARIANTS,
-                        "universe": universe, "limit": limit, "late_from": LATE_FROM},
+                        "universe": universe, "limit": limit, "late_from": LATE_FROM,
+                        **({"study": {k: study[k] for k in ("block", "signals", "data", "evidence")},
+                            "version": STUDY_VERSIONS.get(settings.name)} if study else {})},
                 n_ideas=len(b_trades), mean_beta_adj=st.get("mean_beta_adjusted_pct"),
                 ci=st.get("beta_adjusted_ci95_block_bootstrap"), late_mean=lt.get("mean_beta_adjusted_pct"),
                 series_path=series_path, smoke=bool(limit),
@@ -1604,6 +1891,10 @@ def run(refresh_data: bool = False, workers: int = 4, limit: Optional[int] = Non
                        "left_tail": left_tail(b_trades, sec_events),
                        "monthly_beta_adjusted": extra["monthly_beta_adjusted"]},
             )
+
+    if study:
+        write_study_outputs(study, settings_list, books, book_extras, eval_dates, bar_dates, candidates, funnel_by_date,
+                            sec_events, session_cal, metadata, limit)
 
     if not write_outputs:
         if limit:
@@ -1667,7 +1958,7 @@ if __name__ == "__main__":
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--limit", type=int, default=None, help="Smoke test on the first N stocks (outputs not written)")
     all_variants = (list(VARIANT_PRESETS) + list(STRATEGY_VARIANTS) + list(HYGIENE_VARIANTS) + list(PATTERN_VARIANTS)
-                    + list(PHASE4_VARIANTS) + list(RULE_OFF_VARIANTS) + list(UNKNOWN_EARNINGS_VARIANTS))
+                    + list(PHASE4_VARIANTS) + list(RULE_OFF_VARIANTS) + list(UNKNOWN_EARNINGS_VARIANTS) + list(STUDY_VARIANTS))
     parser.add_argument("--variants", default="", help=f"Comma-separated variants or 'all': {', '.join(all_variants)}")
     parser.add_argument("--placebo", type=int, default=None,
                         help=f"Random-stock placebo draws per idea (default {PLACEBO_DRAWS_FULL}; "
@@ -1678,7 +1969,14 @@ if __name__ == "__main__":
                         help="Comma-separated tickers the live scan had open at the replay session")
     parser.add_argument("--trial-phase", default="adhoc",
                         help="Phase label for the trials registry (e.g. phase2); pre-registered trials only")
+    parser.add_argument("--block", choices=sorted(STUDY_BLOCKS), default=None,
+                        help="Quality study (docs/quality-study.md): run this signal block on the long histories")
+    parser.add_argument("--study-data", action="store_true",
+                        help="Quality study data job: build the long histories and fetch SEC filings from 2007, then stop")
     args = parser.parse_args()
+    if args.study_data:
+        print(json.dumps(prefetch_study_data(args.limit), indent=2, default=str))
+        sys.exit(0)
     chosen = all_variants if args.variants.strip() == "all" else [v.strip() for v in args.variants.split(",") if v.strip()]
     unknown = [v for v in chosen if v not in all_variants]
     if unknown:
@@ -1686,7 +1984,7 @@ if __name__ == "__main__":
     s = run(refresh_data=args.refresh_data, workers=args.workers, limit=args.limit, write_outputs=args.limit is None,
             variants=chosen, universe=args.universe, phase1_only=args.phase1_only,
             placebo=args.placebo, trial_phase=args.trial_phase, replay_session=args.replay_session,
-            replay_active=[t.strip() for t in args.replay_active.split(",") if t.strip()])
+            replay_active=[t.strip() for t in args.replay_active.split(",") if t.strip()], block=args.block)
     if args.phase1_only or args.replay_session:
         print(json.dumps(s, indent=2))
         sys.exit(0)

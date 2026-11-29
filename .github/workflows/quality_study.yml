@@ -1,0 +1,245 @@
+name: Quality study (2008-2022)
+
+# The pre-registered quality study (docs/quality-study.md): Ideas versions Q0-Q3 on signals from
+# 2008-01-02 to 2022-09-30, run as three blocks with an empty book each (scripts/validate_backtest_pipeline.py
+# --block), then pooled and decided by scripts/quality_study.py. A run with `limit` is a smoke run: it is
+# marked smoke in the trials registry and never decides anything.
+# With reference_base_sha set, the reference jobs check that the harness changes leave the 2022-2026
+# results unchanged: the harness at that commit (before the changes) and at this one, on run 40205392302's
+# window (last bar 2026-10-09, before the forward test), must give identical outputs.
+
+on:
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: 'Smoke run: only the first N stocks (empty = the full universe)'
+        required: false
+        default: ''
+      blocks:
+        description: 'Comma-separated blocks to run (the decision needs B1, B2 and B3 from one run)'
+        required: false
+        default: 'B1,B2,B3'
+      placebo:
+        description: 'Placebo draws per idea (empty = 200, or 20 in smoke runs)'
+        required: false
+        default: ''
+      reference_base_sha:
+        description: 'Reference check: the commit before the harness changes (empty = no reference check)'
+        required: false
+        default: ''
+
+concurrency:
+  group: quality-study
+  cancel-in-progress: false
+
+permissions:
+  contents: write   # the trials registry is pushed to main
+
+env:
+  PYTHONPATH: .
+  SKIP_NLP: 'true'
+  SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+  LIMIT_ARG: ${{ inputs.limit && format('--limit {0}', inputs.limit) || '' }}
+  PLACEBO_ARG: ${{ inputs.placebo && format('--placebo {0}', inputs.placebo) || '' }}
+
+jobs:
+  data:
+    name: Long histories and SEC filings
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    outputs:
+      blocks: ${{ steps.plan.outputs.blocks }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.17'
+          cache: 'pip'
+      - run: |
+          python -m pip install pip==26.2.1
+          pip install -r requirements.lock
+      - name: Installed versions (job summary)
+        if: always()
+        shell: bash
+        run: |
+          { echo "### Environment"; echo; echo '```'; python --version; pip freeze; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Blocks
+        id: plan
+        shell: bash
+        env:
+          BLOCKS: ${{ inputs.blocks }}
+        run: |
+          B=$(python -c "import json, os; b = [x.strip() for x in os.environ['BLOCKS'].split(',') if x.strip()]; assert b and set(b) <= {'B1', 'B2', 'B3'}, b; print(json.dumps(b))")
+          echo "Blocks: $B"
+          echo "blocks=$B" >> "$GITHUB_OUTPUT"
+      - name: Long histories from 2006 and SEC filings from 2007
+        run: python scripts/validate_backtest_pipeline.py --study-data $LIMIT_ARG
+      - name: Save the study data
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            data/backtest_history_long/*.parquet
+            data/backtest_history/sec/submissions
+          key: quality-study-data-${{ github.run_id }}
+
+  blocks:
+    name: Block ${{ matrix.block }}
+    needs: data
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        block: ${{ fromJSON(needs.data.outputs.blocks) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.17'
+          cache: 'pip'
+      - run: |
+          python -m pip install pip==26.2.1
+          pip install -r requirements.lock
+      - name: Restore the study data
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            data/backtest_history_long/*.parquet
+            data/backtest_history/sec/submissions
+          key: quality-study-data-${{ github.run_id }}
+          fail-on-cache-miss: true
+      - name: Q0-Q3 on block ${{ matrix.block }}
+        run: >
+          python scripts/validate_backtest_pipeline.py --universe production --workers 4 --block ${{ matrix.block }}
+          --variants no_trend_following,pead_only,best_idea_of_week --trial-phase quality $LIMIT_ARG $PLACEBO_ARG
+      - name: Persist trials (config/research_trials.jsonl on main)
+        if: always()
+        run: python scripts/persist_trials.py outputs/research_trials.jsonl --run-id "${{ github.run_id }}" --push
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: quality-${{ matrix.block }}
+          path: |
+            outputs/quality_${{ matrix.block }}.json
+            outputs/quality_${{ matrix.block }}_trades.csv
+            outputs/production_backtest_summary_production_universe*.json
+            outputs/production_backtest_variants.json
+            outputs/research_trials.jsonl
+          if-no-files-found: warn
+          retention-days: 90
+
+  combine:
+    name: Pooled results and the pass rule
+    needs: [data, blocks]
+    if: always() && needs.data.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.17'
+          cache: 'pip'
+      - run: |
+          python -m pip install pip==26.2.1
+          pip install -r requirements.lock
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: quality-B*
+          path: outputs/blocks
+      - name: Pool the blocks and apply the pass rule
+        run: python scripts/quality_study.py combine outputs/blocks --out outputs/quality_study_results.json --markdown "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: quality-study-results
+          path: outputs/quality_study_results.json
+          retention-days: 90
+
+  reference-data:
+    name: Reference window (run 40205392302)
+    if: inputs.reference_base_sha != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.17'
+          cache: 'pip'
+      - run: |
+          python -m pip install pip==26.2.1
+          pip install -r requirements.lock
+      - name: Prices for 2021-10..2026-10-09 and SEC filings from 2021
+        run: python scripts/quality_study.py reference-data
+      - name: Save the reference data
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            data/backtest_history/*.parquet
+            data/backtest_history/sec/submissions
+          key: quality-reference-data-${{ github.run_id }}
+
+  reference:
+    name: Reference run (${{ matrix.side }})
+    needs: reference-data
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [base, head]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.side == 'base' && inputs.reference_base_sha || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.17'
+          cache: 'pip'
+      - run: |
+          python -m pip install pip==26.2.1
+          pip install -r requirements.lock
+      - name: Restore the reference data
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            data/backtest_history/*.parquet
+            data/backtest_history/sec/submissions
+          key: quality-reference-data-${{ github.run_id }}
+          fail-on-cache-miss: true
+      # Production settings, no placebo: the files above are read as they are (no download)
+      - name: Harness at the ${{ matrix.side }} commit
+        run: python scripts/validate_backtest_pipeline.py --universe production --workers 4 --placebo 0 --trial-phase quality
+      - name: Persist trials (config/research_trials.jsonl on main)
+        if: always()
+        run: python scripts/persist_trials.py outputs/research_trials.jsonl --run-id "${{ github.run_id }}" --push
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: reference-${{ matrix.side }}
+          path: |
+            outputs/production_backtest_summary_production_universe.json
+            outputs/production_backtest_trades_production_universe.csv
+          retention-days: 90
+
+  reference-compare:
+    name: Reference check (base = head)
+    needs: reference
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.17'
+          cache: 'pip'
+      - run: |
+          python -m pip install pip==26.2.1
+          pip install -r requirements.lock
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: reference-*
+          path: outputs/reference
+      - name: Base and head must match; head against run 40205392302
+        run: python scripts/quality_study.py reference outputs/reference/reference-base outputs/reference/reference-head --markdown "$GITHUB_STEP_SUMMARY"

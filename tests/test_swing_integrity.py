@@ -213,6 +213,9 @@ class TestReplayCompare(unittest.TestCase):
         ins = dict(stale, stale=False, insider_incomplete=True)
         self.assertTrue(c("BBB", "2026-11-04", runs=[ins], sl="I").startswith("insider data incomplete"))
         self.assertIn("did not trigger it", c("BBB", "2026-11-04", runs=[ins], sl="T"))
+        gone = {"run_id": 41178793179, "stale": False, "insider_incomplete": False, "done": False, "log_missing": True}
+        self.assertEqual(c("BBB", "2026-10-30", runs=[gone]), "the live run failed before its BUY step (run 41178793179) "
+                         "(job failure; its log is no longer available): no BUYs for this session")
 
     def test_exit_causes(self):
         lv = {"status": "open", "exit_date": None, "exit_reason": None, "pending_exit": None}
@@ -220,6 +223,9 @@ class TestReplayCompare(unittest.TestCase):
         self.assertIn("no exit yet", src_cmp.exit_cause(lv, rp))
         self.assertIn("sells at the next open", src_cmp.exit_cause(dict(lv, pending_exit="time"), rp))
         self.assertIn("does not occur", src_cmp.exit_cause(dict(rp, pending_exit=None), dict(lv, status="open")))
+        ne = src_cmp.exit_cause({"status": "closed", "exit_date": "2026-11-18", "exit_reason": "stop"},
+                                {"status": "closed", "exit_date": "2026-11-05", "exit_reason": "next_earnings"})
+        self.assertTrue(ne.startswith("next-earnings exit: the replay reads today's earnings dates"))
 
 
 if __name__ == "__main__":

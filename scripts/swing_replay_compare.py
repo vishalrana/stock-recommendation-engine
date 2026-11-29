@@ -34,7 +34,10 @@ Key = Tuple[str, str]   # (ticker, signal date)
 
 def nights(since: str, workflow: str = "swing_signals.yml") -> Dict[str, List[Dict[str, Any]]]:
     """Session -> the scheduled live runs that processed it, read from their logs: stale data, sleeve I's
-    insider data, sleeves that had already scanned it, and whether the run reached its end."""
+    insider data, sleeves that had already scanned it, and whether the run reached its end. A run whose log is
+    gone (a job-level failure) is dated by the latest completed session at its creation and counts as failed."""
+    from datetime import datetime
+    from src.utils.market_date import latest_completed_session
     runs = json.loads(subprocess.check_output(["gh", "run", "list", "--workflow", workflow, "--event", "schedule",
                                                "--limit", "300", "--json", "databaseId,createdAt,conclusion,status"]))
     out: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
@@ -44,6 +47,10 @@ def nights(since: str, workflow: str = "swing_signals.yml") -> Dict[str, List[Di
         log = subprocess.run(["gh", "run", "view", str(r["databaseId"]), "--log"], capture_output=True, text=True).stdout
         m = re.search(r"Latest completed NYSE session: (\d{4}-\d{2}-\d{2})", log)
         if not m:
+            created = datetime.fromisoformat(r["createdAt"].replace("Z", "+00:00"))
+            out[latest_completed_session(created).isoformat()].append({
+                "run_id": r["databaseId"], "conclusion": r["conclusion"], "stale": False, "insider_incomplete": False,
+                "done": False, "log_missing": True, "already_scanned": []})
             continue
         out[m.group(1)].append({
             "run_id": r["databaseId"], "conclusion": r["conclusion"], "stale": "[STALE DATA]" in log,
@@ -101,7 +108,8 @@ def replay_only_cause(sleeve: str, ticker: str, s: str, live: Dict[Key, Dict[str
     if sleeve == "I" and all(r["stale"] or r["insider_incomplete"] for r in night_runs):
         return f"insider data incomplete on the night (run {ids}): sleeve I issued nothing"
     if all(not r["done"] for r in night_runs):
-        return f"the live run failed before its BUY step (run {ids})"
+        gone = " (job failure; its log is no longer available)" if all(r.get("log_missing") for r in night_runs) else ""
+        return f"the live run failed before its BUY step (run {ids}){gone}: no BUYs for this session"
     return f"the live job scanned this session (run {ids}) and issued nothing for the sleeve: the night's data did not trigger it"
 
 
@@ -130,13 +138,18 @@ def live_only_cause(ctx, sleeve: str, ticker: str, s: str, replay: Dict[Key, Dic
     ok, why = check_g0(ticker, sleeve, d, bool(ctx.members[ticker].iat[si] and ctx.liquid[ticker].iat[si]),
                        a.locked(i), set(), {}, reactions, ctx.cal)
     if not ok:
-        return f"G0 on today's bars: {why}"
+        note = " (earnings dates known today, including reports filed since the night)" if "arnings" in why else ""
+        return f"G0 on today's bars: {why}{note}"
     if build_signal(ctx, sleeve, ticker, ts, extra) is None:
         return "the sleeve's rule fails on today's bars"
     return "triggers on today's bars too; the replay skipped it for another reason"
 
 
 def exit_cause(lv: Dict[str, Any], rp: Dict[str, Any]) -> str:
+    if "next_earnings" in (lv.get("exit_reason"), rp.get("exit_reason")):
+        return (f"next-earnings exit: the replay reads today's earnings dates (reports filed since the night) and exits "
+                f"{rp['exit_date'] or 'not yet'} ({rp['exit_reason'] or 'open'}); the live book exited "
+                f"{lv['exit_date'] or 'not yet'} ({lv['exit_reason'] or 'open'}) on the dates it knew then")
     if lv["status"] == "open" and rp["status"] == "closed":
         return ("the live book decided this exit and sells at the next open" if lv.get("pending_exit") else
                 f"the replay exits on {rp['exit_date']} ({rp['exit_reason']}) on today's bars; the live book has no exit yet")

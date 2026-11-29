@@ -160,6 +160,27 @@ class TestLateStartsAndSummary(unittest.TestCase):
             self.assertIn("APPRISE_URLS is not set", wh.notify("x", True))
 
 
+class TestDeadlineSession(unittest.TestCase):
+    """The session checked is the latest whose nightly and swing were due by 18:00 UTC the next day."""
+
+    def test_weekday(self):
+        # Tue 2026-12-01: on time Monday's runs are not due until 18:00, so Friday's session is checked;
+        # 9 and 12 hours late (after Tuesday's 21:15 UTC close) it is Monday's, never Tuesday's
+        self.assertEqual(wh.deadline_session(T("2026-12-01T14:07")), dt.date(2026, 11, 27))
+        self.assertEqual(wh.deadline_session(T("2026-12-01T23:07")), dt.date(2026, 11, 30))
+        self.assertEqual(wh.deadline_session(T("2026-12-02T02:07")), dt.date(2026, 11, 30))
+        # Monday 30 Nov, 9 hours late: Monday's own session closed but is not due; Friday's is
+        self.assertEqual(wh.deadline_session(T("2026-11-30T23:07")), dt.date(2026, 11, 27))
+
+    def test_weekend(self):
+        # Sat 2026-11-28 on time: Friday's runs are due at 18:00, so Wednesday's (Thursday was Thanksgiving)
+        self.assertEqual(wh.deadline_session(T("2026-11-28T14:07")), dt.date(2026, 11, 25))
+        self.assertEqual(wh.deadline_session(T("2026-11-28T23:07")), dt.date(2026, 11, 27))
+        self.assertEqual(wh.deadline_session(T("2026-11-29T02:07")), dt.date(2026, 11, 27))
+        self.assertEqual(wh.deadline_session(T("2026-11-29T14:07")), dt.date(2026, 11, 27))
+        self.assertEqual(wh.deadline_session(T("2026-11-28T18:00")), dt.date(2026, 11, 27))   # on the deadline
+
+
 class TestSwingMarker(unittest.TestCase):
     def marker(self, rows):
         client = mock.MagicMock()
@@ -173,6 +194,13 @@ class TestSwingMarker(unittest.TestCase):
         self.assertEqual(self.marker(ok)(s), "swing_sleeve_status last_session; no BUY scan yet on it for sleeve(s) I")
         self.assertIsNone(self.marker([{"sleeve": "T", "details": {"last_session": "2026-11-27", "stale": True}}])(s))
         self.assertIsNone(self.marker([{"sleeve": "T", "details": {"last_session": "2026-11-25"}}])(s))
+
+    def test_a_later_session_counts(self):
+        # an on-time Tuesday check of Friday's session runs after Monday's swing
+        later = [{"sleeve": "T", "details": {"last_session": "2026-11-30", "stale": False, "processed_session": "2026-11-30"}}]
+        self.assertEqual(self.marker(later)(dt.date(2026, 11, 27)), "swing_sleeve_status last_session")
+        stale = [{"sleeve": "T", "details": {"last_session": "2026-11-30", "stale": True}}]
+        self.assertIsNone(self.marker(stale)(dt.date(2026, 11, 27)))
 
 
 if __name__ == "__main__":

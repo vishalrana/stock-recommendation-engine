@@ -5,9 +5,11 @@ Fails, so GitHub emails the owner, and writes a job summary when:
   - a scheduled workflow is not active. GitHub disables a public repo's scheduled workflows after
     60 days without activity (disabled_inactivity): those are re-enabled through the API and still
     reported. One disabled by hand (disabled_manually) is reported and never re-enabled;
-  - the latest completed NYSE session has no successful nightly in scan_log, and no non-success row
-    documented with a run id;
-  - the swing job has not processed the latest completed session (its per-session marker);
+  - the checked session has no successful nightly in scan_log, and no non-success row documented with
+    a run id. The checked session is the latest whose deadline has passed: the nightly and swing for
+    session S are due by 18:00 UTC the day after S. The check starts hours late, often before that
+    day's nightly and swing have run, so the run's own latest completed session would fail for no reason;
+  - the swing job has not processed the checked session or a later one (its per-session marker);
   - a weekly run is missing at the next day's check: Saturday's parity replay and forward-test review,
     Sunday's earnings refresh and cache-tools run (on a month's first Sunday, the rebuild must have run
     and passed).
@@ -33,7 +35,19 @@ REPO = os.environ.get("GITHUB_REPOSITORY", "vishalrana/stock-recommendation-engi
 WEEKLY = ("parity_replay.yml", "refresh_earnings.yml", "price_refresh_timing.yml", "forward_test_review.yml")
 LATE_CHECKED = ("nightly_scan.yml", "swing_signals.yml")
 LATE_START = dt.timedelta(hours=6)
+DEADLINE = dt.time(18, 0)   # UTC, on the calendar day after the session
 RUN_ID = re.compile(r"\b\d{10,12}\b")
+
+
+def deadline_session(now: dt.datetime) -> dt.date:
+    """The latest NYSE session whose nightly and swing were due (18:00 UTC the day after it) by `now`."""
+    from src.utils.market_date import is_nyse_session, latest_completed_session
+    s = latest_completed_session(now)
+    while dt.datetime.combine(s + dt.timedelta(days=1), DEADLINE, UTC) > now:
+        s -= dt.timedelta(days=1)
+        while not is_nyse_session(s):
+            s -= dt.timedelta(days=1)
+    return s
 
 
 def crons(root: str = PROJECT_ROOT) -> Dict[str, List[str]]:
@@ -179,14 +193,17 @@ def slot_of_runs(runs: List[dict], cron_list: List[str]) -> List[Tuple[dict, dt.
 
 def swing_marker(client) -> Callable[[dt.date], Optional[str]]:
     """The swing job's processed marker: every run writes swing_sleeve_status.details.last_session (with
-    stale=true when SPY's bar is old), and processed_session per sleeve, even when it issues nothing."""
+    stale=true when SPY's bar is old), and processed_session per sleeve, even when it issues nothing.
+    A check that starts on time sees the next session's run already done, so a later session counts.
+    shortcut: the table keeps only the latest session, so a session the job skipped entirely is caught only
+    by a check that runs before the next session's swing; a per-session swing record would close that."""
     def processed(session: dt.date) -> Optional[str]:
+        s = session.isoformat()
         rows = client.table("swing_sleeve_status").select("sleeve,details").execute().data or []
-        if not any((r.get("details") or {}).get("last_session") == session.isoformat()
+        if not any(((r.get("details") or {}).get("last_session") or "") >= s
                    and not (r.get("details") or {}).get("stale") for r in rows):
             return None
-        lag = sorted(r["sleeve"] for r in rows if (r.get("details") or {}).get("processed_session")
-                     not in (None, session.isoformat()))
+        lag = sorted(r["sleeve"] for r in rows if ((r.get("details") or {}).get("processed_session") or s) < s)
         return "swing_sleeve_status last_session" + (f"; no BUY scan yet on it for sleeve(s) {', '.join(lag)}" if lag else "")
     return processed
 
@@ -250,7 +267,7 @@ def run_checks(gh, client, now: dt.datetime, session: dt.date, scheduled: Dict[s
 
 def summary(now: dt.datetime, session: dt.date, fails: List[str], warns: List[str], notes: List[str], sent: str) -> str:
     lines = [f"### Workflow health {now:%Y-%m-%d %H:%M} UTC: {'FAILED' if fails else 'OK'}", "",
-             f"Latest completed session: {session}.", ""]
+             f"Session checked: {session} (the latest whose nightly and swing were due by 18:00 UTC the next day).", ""]
     for title, items in (("Failures", fails), ("Warnings (no failure)", warns), ("Checked", notes)):
         if items:
             lines += [f"**{title}**", ""] + [f"- {x}" for x in items] + [""]
@@ -261,9 +278,8 @@ def main() -> int:
     from dotenv import load_dotenv
     load_dotenv(os.path.join(PROJECT_ROOT, ".env"))
     from jobs.supabase_client import get_client
-    from src.utils.market_date import latest_completed_session
     now = dt.datetime.now(UTC)
-    session = latest_completed_session(now)
+    session = deadline_session(now)
     gh, client = GitHub(os.environ.get("GITHUB_TOKEN")), get_client()
     fails, warns, notes = run_checks(gh, client, now, session, crons(), swing_processed=swing_marker(client))
     text = summary(now, session, fails, warns, notes, "")

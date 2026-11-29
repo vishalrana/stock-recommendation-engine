@@ -2,7 +2,8 @@ name: Workflow health
 
 # Daily check of the scheduled workflows (scripts/workflow_health.py). It fails, so GitHub emails
 # the owner, when a scheduled workflow is not active (one disabled for inactivity is re-enabled),
-# when the latest completed session has no successful nightly or no swing "processed" marker, or
+# when the latest session whose 18:00 UTC next-day deadline has passed has no successful nightly or
+# no swing "processed" marker, or
 # when a weekly run is missing; it warns on runs that started more than 6 hours after their cron.
 
 on:

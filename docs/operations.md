@@ -52,8 +52,8 @@ Moved verbatim from CLAUDE.md on 2026-10-14; CLAUDE.md holds the binding rules a
 | Check | Fails when |
 |---|---|
 | Workflow states | A workflow with a cron isn't `active`. One disabled for inactivity (`disabled_inactivity`) is re-enabled through the API and still reported. One disabled by hand is reported and left as it is. |
-| Nightly | The latest completed NYSE session has no `success` row in `scan_log`, and no non-success row with a run id. |
-| Swing | `swing_sleeve_status` has no processed marker for the latest completed session (`details.last_session` or `processed_session`). |
+| Nightly | The checked session has no `success` row in `scan_log`, and no non-success row with a run id. The checked session is the latest whose nightly and swing were due: by 18:00 UTC on the day after the session (the check starts hours late, often before that day's runs). |
+| Swing | `swing_sleeve_status` has no non-stale processed marker for the checked session or a later one (`details.last_session`; `processed_session` per sleeve). |
 | Weekly runs | One of these has no non-cancelled run since its slot, checked the next day: Saturday's parity replay and forward-test review, Sunday's earnings refresh and cache tools. On a month's first Sunday, the cache rebuild must also have run and passed. |
 | Late starts (warning only) | A nightly or swing run of the last day was created more than 6 h after its cron. Since November this warns most days (see below). |
 

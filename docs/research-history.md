@@ -1123,3 +1123,8 @@ Its decisions were D1–D5. Nothing here changes the production Ideas configurat
 - Live only, replay book held the pair (9): RAPP 10-26, STC 10-28, DOX 11-17, ENOV 11-17, MP 11-17, HPP 11-20, OBK 11-20, COHR 11-25, BHRB 11-27
 - Live only, no insider cluster on today's data (3): FUL 10-20, PDI 10-28, PAM 11-05
 - Live only, no raw trigger on today's bars (2): HEI 10-14, INBX 10-15
+
+## Portfolio study (2026-11-29)
+
+- **User decision D1 (2026-11-29):** research on US data reopens for a different product, a monthly portfolio. This follows the quality study, which ended Ideas profit research. The Ideas engine, the swing sleeves, the forward test, the review rules and every frozen evidence file are unchanged.
+- **Pre-registration:** `docs/portfolio-study.md`, the user's text verbatim, before any study run, with a pointer in CLAUDE.md. It covers three designs on 2008–2022: P1 a ranked C6 portfolio, P1v a volatility-managed P1, and P2 opportunistic insiders. It fixes their measures, a five-part pass rule with Holm across the three, and the decision.

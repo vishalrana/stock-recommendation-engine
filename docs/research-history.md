@@ -832,12 +832,16 @@ Sources: the live ranking from the cache the 2026-10-20 nightly saved (`Linux-da
   - Current signals were unaffected: clusters use the last 30 days, which the daily Form 4s cover, and the 2026 routine test reads 2023–2025.
   - From January 2027, though, the routine test would have missed 2026's April–December purchases.
 - **Fix:** `scripts/build_insider_history.py` reads 2026Q2 onward from the new path (`url_for`) and earlier quarters from the old one. No rule, threshold or parser changed.
-- **Scope:** the live job downloads any quarter it has not cached, so the next swing run adds 2026Q2 and Q3 to sleeve I's history for future runs. Past signals are not regenerated.
+- **Scope:** the live job downloads any quarter it has not cached, so the next swing run that reaches SEC adds 2026Q2 and Q3 to sleeve I's history for future runs. Past signals are not regenerated.
 - **Unchanged:** the portfolio study reads only 2006–2022 quarters, from the old path.
 - **Hang in the insider step (same day):** the next swing run (46691244064, on the fix) did not rebuild. The data-set download hit a 300 s read timeout from www.sec.gov before any quarter was read, as run 46684670099 had on the old code and run 46218128468 on 2026-11-29. The runs of 2026-11-28 and run 46215599553 were not affected.
   - Each time, it was the first www.sec.gov request after the roughly 20-minute SEC filings load. The new path itself downloads in seconds (checked locally).
   - Sleeve I failed closed on those runs and issued nothing. Its next complete run catches up the skipped session.
-  - The likely cause is a pooled www.sec.gov connection from the run's start, dropped silently while idle and then reused. `jobs/generate_swing_signals.py` now closes the shared SEC session's pooled connections before the insider step, so it reconnects. Connection handling only, no data or rule change.
+  - The likely cause is a pooled www.sec.gov connection from the run's start, dropped silently while idle and then reused. `jobs/generate_swing_signals.py` now closes the shared SEC session's pooled connections before the insider step, so it reconnects (#91). Connection handling only, no data or rule change.
+- **Rebuild (swing run 46698960225, commit `cecfd45`):** sleeve I's history now holds 2026Q2 (6,821 code-P purchase rows, from original Form 4s) and 2026Q3 (6,805 rows).
+  - Purchase rows went from 162,917 to 176,543 and issuer symbols from 9,113 to 9,616. Only 2026Q4 is missing; SEC has not published it.
+  - The insider data was complete (41 of 41 daily Form 4 days).
+  - Sleeves T, E, N and P had already scanned session 2026-11-30. Sleeve I ran its registered catch-up for that session, which runs 46684670099 and 46691244064 had skipped (2 SHADOW signals; counts only). No earlier signal was regenerated.
 
 ## Operations: stopped schedules and swing ledger integrity (2026-11-28)
 

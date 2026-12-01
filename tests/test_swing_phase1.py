@@ -134,6 +134,13 @@ class TestInsiderPurchasesParser(unittest.TestCase):
         q2 = qualifying_purchases(pd.concat(rows, ignore_index=True), lambda cik, s, fd: "AAPL")
         self.assertNotIn("0001-24-0001", set(q2["accession"]))
 
+    def test_data_set_url_moves_from_2026q2(self):
+        from scripts.build_insider_history import url_for
+        self.assertTrue(url_for(2006, 1).endswith("/files/structureddata/data/insider-transactions-data-sets/2006q1_form345.zip"))
+        self.assertIn("/files/structureddata/", url_for(2026, 1))
+        for y, q in ((2026, 2), (2026, 3), (2027, 1)):
+            self.assertTrue(url_for(y, q).endswith(f"/files/datastandardsinnovation/data/insider-transactions-data-sets/{y}q{q}_form345.zip"))
+
 
 class TestShortInterestPublicationDate(unittest.TestCase):
     def test_publication_date_formula(self):

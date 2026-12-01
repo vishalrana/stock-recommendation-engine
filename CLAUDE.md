@@ -77,11 +77,7 @@ Get the maths and recommendation logic right first. Do not add complexity for it
 - **SEC acceptance times** (#63, 2026-10-25): EDGAR switched `acceptanceDateTime` to true UTC, document by document from about 2026-10-14. The parser assumed the old convention, so the earlier evidence runs and the nightlies up to session 2026-10-23 read some earnings reaction sessions a day early. No issued forward-test idea changes. Details: `docs/research-history.md`.
 - **Open items**:
   - There is no `APPRISE_URLS` secret.
-  - Sleeve I's 2026 insider data sets (checked 2026-12-01):
-    - SEC lists the data sets through 2026Q3; 2026Q4 is not published yet.
-    - 2026Q2 and Q3 moved to `/files/datastandardsinnovation/data/insider-transactions-data-sets/`. `scripts/build_insider_history.py` reads the old `structureddata` path, which returns 404, so sleeve I's history still ends with 2026Q1.
-    - Daily Form 4s cover the 30-day cluster window. From January 2027, though, the routine test would miss 2026's April–December purchases.
-    - Reading the new path changes sleeve I's data and is a user decision.
+  - Sleeve I's insider data sets: SEC moved 2026Q2 onward to a new path, and `scripts/build_insider_history.py` now reads it (2026-12-01; data source only, no rule change). The next swing run adds 2026Q2–Q3 for future runs, and 2026Q4 will follow once SEC publishes it. Details: `docs/research-history.md`, data handling.
 
 ## Tests
 

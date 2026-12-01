@@ -825,6 +825,16 @@ Sources: the live ranking from the cache the 2026-10-20 nightly saved (`Linux-da
 - **Tuesday's nightly** (session 2026-10-26, cron 01:00 UTC on 2026-10-27): the first with #52, #53, #63, #66, #68, #69 and #71. It also makes a one-time SEC refetch (cache format `v3-tz`).
 - **Saturday's replay** (2026-10-31), the first with a saved live ranking.
 
+### SEC insider data-set path (2026-12-01; sleeve I data source)
+
+- **Problem:** SEC moved the Insider Transactions Data Sets from 2026Q2 onward to `/files/datastandardsinnovation/data/insider-transactions-data-sets/`. 2026Q2 was published 2026-07-09 and 2026Q3 on 2026-10-07. The old `/files/structureddata/...` path returns 404 for those quarters.
+  - So every live swing run logged them as missing (run 46127990151: `['2026q2:404', '2026q3:404', '2026q4:404']`), and sleeve I's purchase history ended with 2026Q1.
+  - Current signals were unaffected: clusters use the last 30 days, which the daily Form 4s cover, and the 2026 routine test reads 2023–2025.
+  - From January 2027, though, the routine test would have missed 2026's April–December purchases.
+- **Fix:** `scripts/build_insider_history.py` reads 2026Q2 onward from the new path (`url_for`) and earlier quarters from the old one. No rule, threshold or parser changed.
+- **Scope:** the live job downloads any quarter it has not cached, so the next swing run adds 2026Q2 and Q3 to sleeve I's history for future runs. Past signals are not regenerated.
+- **Unchanged:** the portfolio study reads only 2006–2022 quarters, from the old path.
+
 ## Operations: stopped schedules and swing ledger integrity (2026-11-28)
 
 The user's operations prompt of 2026-11-28 listed eight findings from a read-only review (public Actions pages and the `signals-ledger` branch) and decisions D1–D6. Each finding was checked against the Actions API, Supabase and the run logs. Nothing here changes a strategy rule, threshold, scoring input or evidence file: `config/strategy_performance.json` stays at run 39384088732, and the cards' issued evidence stays at run 40205392302. No forward-test return (Ideas or swing) was computed, printed or summarised. Only counts and integrity checks are reported.

@@ -1,7 +1,8 @@
 """
 SEC Insider Transactions Data Sets -> purchases table (swing sleeve I)
 =====================================================================
-Source: SEC DERA "Insider Transactions Data Sets" (Forms 3/4/5), one ZIP per quarter from 2006Q1:
+Source: SEC DERA "Insider Transactions Data Sets" (Forms 3/4/5), one ZIP per quarter from 2006Q1 (2026Q2 onward
+under files/datastandardsinnovation/data/insider-transactions-data-sets/, see url_for):
 https://www.sec.gov/files/structureddata/data/insider-transactions-data-sets/<YYYY>q<Q>_form345.zip
 
 Table and field names are the data set's own (insider_transactions_readme.htm; checked on the
@@ -50,6 +51,13 @@ PURCHASES = os.path.join(OUT_DIR, "insider_purchases.parquet")
 SYMBOL_MAP = os.path.join(OUT_DIR, "insider_symbol_cik.parquet")
 ZIP_CACHE = os.path.join(OUT_DIR, "insider_zips")
 URL = "https://www.sec.gov/files/structureddata/data/insider-transactions-data-sets/{y}q{q}_form345.zip"
+# SEC publishes 2026Q2 onward under a new path; the old one returns 404 for them (checked 2026-12-01)
+NEW_URL = "https://www.sec.gov/files/datastandardsinnovation/data/insider-transactions-data-sets/{y}q{q}_form345.zip"
+NEW_URL_FROM = (2026, 2)
+
+
+def url_for(y: int, q: int) -> str:
+    return (NEW_URL if (y, q) >= NEW_URL_FROM else URL).format(y=y, q=q)
 
 
 def clean_symbol(raw) -> str:
@@ -145,7 +153,7 @@ def build(start: date = date(2006, 1, 1), end: Optional[date] = None, limit: Opt
             syms.append(pd.read_parquet(spath))
             continue
         time.sleep(0.2)
-        r = sec._session.get(URL.format(y=y, q=q), headers={"User-Agent": sec.user_agent}, timeout=300)
+        r = sec._session.get(url_for(y, q), headers={"User-Agent": sec.user_agent}, timeout=300)
         if r.status_code != 200:
             missing.append(f"{y}q{q}:{r.status_code}")
             continue

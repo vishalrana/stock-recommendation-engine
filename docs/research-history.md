@@ -1163,4 +1163,120 @@ Four jobs: ticker lists, long histories from 2004, Form 4 data (data sets 2006Q1
   - The placebo draws eligible, tradable U2 names, at P1v's exposure for P1v. Months without holdings count as a zero difference.
 - **Earnings share:** an 8-K item 2.02 reaction session after the entry open, up to and including the exit session.
 
-Tests: `tests/test_portfolio_study.py`, 35 tests, registered in `scripts/run_all_regressions.py`.
+Tests: `tests/test_portfolio_study.py`, 35 tests (36 after #88), registered in `scripts/run_all_regressions.py`.
+
+### Runs
+
+- **Smoke run 46247070189** (commit `d87a8b1`; 40 S&P 500 members and 40 U1 stocks):
+  - All four jobs succeeded in 7 minutes. Its six trial records are marked smoke (commit `4a46a13`), and it decided nothing.
+  - The cross-check on its 25 insiders matched exactly (Jaccard 1.0).
+  - One EDGAR filing was lost to an HTTP 504 that outlasted five retries. #88 (CI 46247845899) therefore tries failed SEC fetches once more after 60 seconds. That is a fetch change only.
+- **Full run 46248086437** (commit `4bdd472`; success):
+  - Jobs: ticker lists 1 minute; Form 4 data 1 h 16 min; long histories 2 h 0 min, in parallel with the Form 4 data; study 8 minutes. No job came near the 6-hour limit, so nothing was split by block.
+  - Verified 2026-12-01: every design finished in both universes, 176 months each. Between the smoke run and this one, the only code change was #88. The other commit in between holds only the smoke run's own trial records.
+  - Trial records: six, commit `92ecc4a` (2026-11-29 11:43 UTC). The three U2 records decide; the three U1 records are report only.
+- **Data:**
+  - Prices: 5,878 tickers requested (5,570 U1 stocks, 862 S&P 500 members of 2007–2022, 12 ETFs with SPY and MTUM). 5,617 downloaded; 261 symbols returned nothing, mostly delisted. 5,605 stocks have prices, and the adjustment identities pass.
+  - Data sets 2006Q1–2022Q3: 67 quarters, 3,835,178 P/S rows from original Form 4s. They give 250,075 candidate officer and director purchase rows in mapped U1 or S&P 500 stocks, from 26,358 insiders, whose P/S history is 1,016,321 rows.
+- **EDGAR 2005:** 1,195 insiders needed their 2005 Form 4s. 14,049 filings were read (2005 for all of them, 2006–2007 for the 258 U2 insiders), giving 12,529 P/S rows from 2005 filings.
+  - 9 filings failed after the retry: 7 had XML that does not parse, and 2 returned HTTP 502 or 504.
+  - So 6 insiders' 2005 records are incomplete. Their 2008 purchases were classified "unknown" and left out: 3 U2 rows and 7 U1 rows.
+- **Cross-check of record** (258 U2 insiders, Form 4s filed in 2006–2007): passed, Jaccard 0.9993 against the 0.98 threshold.
+  - Filings: 2,613 by the EDGAR route against 2,614 in the data sets. Months: 1,408 in both, 0 only on the EDGAR route, 1 only in the data sets.
+  - That one month, insider 1082878 in April 2006, belongs to the filing that returned HTTP 502 twice.
+- **Acceptance times:** 4,501 filings dated on a month's last session; all 4,501 times read from EDGAR headers, none on a day other than the filing date.
+
+### Results (U2 decides; net of 10 bps per side; alpha is CAPM against SPY, annualized)
+
+| Design | Window | Months held | Alpha %/yr (95% CI) | Beta | p | Placebo diff %/month (95% CI) | Alpha at 20 bps |
+|---|---|---|---|---|---|---|---|
+| P1 | full | 176/176 | +0.93 (−2.84 to +4.39) | 0.70 | Holm 0.916 (raw 0.330) | −0.24 (−0.73 to +0.08) | +0.27 |
+| P1 | B1 | 59/59 | −0.16 (−8.95 to +6.34) | 0.70 | raw 0.536 | −0.41 (−1.56 to +0.29) | −0.78 |
+| P1 | B2 | 60/60 | +4.09 (−2.27 to +7.65) | 0.71 | raw 0.100 | −0.04 (−0.51 to +0.39) | +3.47 |
+| P1 | B3 | 57/57 | −1.30 (−8.71 to +4.07) | 0.70 | raw 0.721 | −0.27 (−1.17 to +0.18) | −2.02 |
+| P1v | full | 176/176 | +1.05 (−3.27 to +4.45) | 0.58 | Holm 0.916 (raw 0.305) | −0.12 (−0.48 to +0.15) | +0.45 |
+| P1v | B1 | 59/59 | +1.05 (−5.20 to +4.85) | 0.53 | raw 0.360 | −0.12 (−0.78 to +0.44) | +0.52 |
+| P1v | B2 | 60/60 | +4.16 (−2.19 to +7.58) | 0.69 | raw 0.101 | −0.07 (−0.55 to +0.35) | +3.54 |
+| P1v | B3 | 57/57 | −3.79 (−14.51 to +3.38) | 0.61 | raw 0.847 | −0.17 (−0.92 to +0.23) | −4.45 |
+| P2 | full | 166/176 | −4.50 (−11.66 to +5.26) | 1.09 | Holm 0.916 (raw 0.790) | −0.16 (−0.67 to +0.53) | −6.59 |
+| P2 | B1 | 55/59 | −0.30 (−8.31 to +10.46) | 1.23 | raw 0.478 | +0.08 (−0.68 to +0.85) | −2.38 |
+| P2 | B2 | 56/60 | −9.92 (−22.46 to +1.34) | 0.87 | raw 0.963 | −0.69 (−1.66 to +0.11) | −11.97 |
+| P2 | B3 | 55/57 | +0.34 (−17.92 to +11.03) | 1.01 | raw 0.643 | +0.14 (−0.95 to +0.90) | −1.82 |
+
+| Design | R1 60+ months | R2 alpha, CI and Holm p | R3 alpha > 0 in every block | R4 placebo diff and CI > 0 | R5 alpha > 0 at 20 bps | Verdict |
+|---|---|---|---|---|---|---|
+| P1 | pass | fail | fail (B1, B3) | fail | pass | FAIL |
+| P1v | pass | fail | fail (B3) | fail | pass | FAIL |
+| P2 | pass | fail | fail (B1, B2) | fail | fail | FAIL |
+
+- Newey-West t of the full-window alpha: P1 0.51, P1v 0.53, P2 −1.17. Months are assigned to blocks by return month, February 2008 to September 2022.
+- **Other measures (U2)**
+
+  | Design | Traded weight a month | Max drawdown | Worst month | Against MTUM from 2013-05 (113 months) |
+  |---|---|---|---|---|
+  | P1 | 0.55 | −43.4% | −16.0% (2020-03) | −3.39%/yr (monthly −0.28%, CI −0.88% to +0.15%); cumulative +116% against +188% |
+  | P1v | 0.51 | −30.9% | −16.0% (2020-03, exposure 1.0) | −5.24%/yr (monthly −0.44%, CI −1.29% to +0.08%); +84% against +188% |
+  | P2 | 1.75 | −61.2% | −25.4% (2008-10) | not part of the design |
+
+  - Traded weight is the two-sided total after the first month. P1v's exposure averaged 0.90 (minimum 0.37) and was below 1 in 41% of months.
+  - P1 and P1v hold 25 stocks; P2 held 4.7 on average (at most 21).
+- **P1's earnings-month share (report only):** 47.5% of P1's summed monthly gross return (0.607 of 1.276) came from holding-months whose stock had an 8-K item 2.02 reaction inside the holding period. Those were 1,475 of the 4,282 holding-months with SEC data. 118 holding-months (2.7%) had none: 10 of 353 tickers' SEC pages were refused by the acceptance-time convention check.
+- **U1 (confirmation only, not part of the decision)**
+
+  | Design | Alpha %/yr full (95% CI) | Beta | Holm p | Placebo diff %/month (95% CI) | 20 bps | B1, B2, B3 alpha | Max drawdown | Against MTUM |
+  |---|---|---|---|---|---|---|---|---|
+  | P1 | −0.50 (−5.03 to +4.08) | 0.72 | 1.000 | −0.26 (−0.86 to +0.18) | −1.47 | −0.48, +3.51, −4.36 | −45.9% | −5.53%/yr |
+  | P1v | −0.36 (−4.92 to +4.01) | 0.59 | 1.000 | −0.08 (−0.49 to +0.27) | −1.24 | +0.96, +3.48, −6.98 | −33.1% | −7.49%/yr |
+  | P2 | −8.52 (−13.77 to −2.75) | 1.20 | 1.000 | −0.41 (−0.76 to +0.01) | −10.73 | +0.12, −13.23, −9.31 | −54.1% | not part of the design |
+
+  On U1 each design passes R1 only.
+
+### Decision (registered Decision section, applied mechanically)
+
+**No design passes.** P1, P1v and P2 each fail the five-part rule, so each is closed for good, with no re-tuning, and no forward shadow portfolio is built.
+- The decision rests on the full non-smoke run 46248086437: all three blocks, one commit.
+- As registered, a pass would have been weak evidence, because these results had been partly seen and survivorship flatters them. The fails are decisive.
+- The Ideas engine, the swing sleeves, the forward test, its reviews and the frozen evidence files are unchanged.
+
+### Data coverage by signal year (U2)
+
+| Year | S&P 500 members (mean at month-ends) | With a bar | Eligible | Form 4 filings with P or S (all issuers) | U2 purchases classified | Opportunistic | Routine | Excluded (no 3-year history) | Unknown (2005) | P2 months held | P2 mean stocks | Member-days without a bar |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 2008 | 497.9 | 303.6 | 293.7 | 77,256 | 926 | 116 | 112 | 695 | 3 | 12 | 7.00 | 39.1% |
+| 2009 | 498.9 | 315.6 | 304.0 | 58,766 | 503 | 74 | 85 | 344 | 0 | 11 | 4.50 | 36.8% |
+| 2010 | 498.1 | 326.6 | 322.4 | 63,784 | 462 | 47 | 87 | 328 | 0 | 12 | 3.58 | 34.5% |
+| 2011 | 497.1 | 330.4 | 326.4 | 60,677 | 495 | 59 | 86 | 350 | 0 | 11 | 3.92 | 33.6% |
+| 2012 | 497.1 | 340.8 | 337.0 | 61,644 | 446 | 43 | 125 | 278 | 0 | 10 | 3.08 | 31.5% |
+| 2013 | 497.0 | 351.2 | 348.2 | 64,945 | 422 | 67 | 108 | 247 | 0 | 12 | 5.00 | 29.4% |
+| 2014 | 498.2 | 357.3 | 355.4 | 62,716 | 396 | 46 | 101 | 249 | 0 | 10 | 3.42 | 28.3% |
+| 2015 | 500.9 | 368.3 | 366.8 | 60,151 | 526 | 81 | 102 | 343 | 0 | 11 | 5.42 | 26.5% |
+| 2016 | 505.6 | 387.3 | 384.2 | 53,518 | 593 | 72 | 185 | 336 | 0 | 12 | 4.33 | 23.4% |
+| 2017 | 506.0 | 402.6 | 400.8 | 55,261 | 499 | 47 | 142 | 310 | 0 | 11 | 3.58 | 20.5% |
+| 2018 | 505.6 | 411.3 | 410.5 | 55,692 | 622 | 75 | 174 | 373 | 0 | 12 | 5.67 | 18.7% |
+| 2019 | 505.0 | 425.0 | 422.0 | 52,859 | 607 | 77 | 143 | 387 | 0 | 11 | 5.67 | 15.9% |
+| 2020 | 505.0 | 440.6 | 437.4 | 57,076 | 698 | 92 | 127 | 479 | 0 | 11 | 6.50 | 12.8% |
+| 2021 | 505.0 | 450.2 | 449.1 | 63,150 | 472 | 59 | 82 | 331 | 0 | 12 | 4.58 | 10.9% |
+| 2022 | 504.0 | 460.2 | 458.9 | 36,946 | 432 | 42 | 110 | 280 | 0 | 8 | 4.62 | 8.3% |
+
+- 2022 has signals through August and filings through Q3.
+- Every eligible U2 stock resolved to an SEC CIK in every year.
+- Purchases classified are (filing, insider, stock) rows known by the cutoff in an eligible stock. In total, 997 were opportunistic, 1,769 routine, 5,330 excluded and 3 unknown.
+- 186 purchases, across all universes, were accepted after 20:00 ET on their month's last session, or later in that month, so they count for no month.
+- Member-days without a bar are full calendar years: the survivorship the registration names (39% in 2008, 8% in 2022).
+
+## Records close-out (2026-12-01)
+
+- **`docs/research-summary.md`:** one table of every pre-registered study and swing sleeve so far, linked from CLAUDE.md.
+- **Sleeve I's 2026 data sets** (open item corrected; no change to sleeve I's data or rules):
+  - SEC's listing page names the data sets through 2026Q3. 2026Q4 is not published yet.
+  - 2026Q2 (published 2026-07-09) and 2026Q3 (2026-10-07) sit under a new path, `/files/datastandardsinnovation/data/insider-transactions-data-sets/`. `scripts/build_insider_history.py` reads `/files/structureddata/data/...`, where they return 404, so the live job still logs them as missing (swing run 46127990151 of 2026-11-28: `['2026q2:404', '2026q3:404', '2026q4:404']`). Sleeve I's history therefore ends with 2026Q1.
+  - The cluster test needs only the last 30 days, which the daily Form 4s cover.
+  - The routine test reads the three prior calendar years, so from January 2027 it would miss 2026's April–December purchases. Reading the new path is a data change for sleeve I and needs the user's decision.
+- **Health checks since 2026-11-30:** run 46576994440 is the Monday 2026-11-30 14:07 UTC slot. GitHub created it on Tuesday 2026-12-01 at 04:36 UTC, 14.5 h late. Result:
+  - It succeeded with "OK" for session 2026-11-27, the latest due by 18:00 UTC the next day (nightly run 46127475496, swing marker processed).
+  - It gave no late-start warnings, because no scheduled nightly or swing run fell in its 24-hour look-back.
+  - The run before it, 46313342866 (Sunday 2026-11-29 slot, 7.5 h late), gave the same result.
+- **Start delays** (`created_at` minus the cron slot; each day's runs paired with its slots in creation order, which reproduces the recorded week of 2026-11-23):
+  - Week of 2026-11-23: nightly 10 runs, median 9.2 h (max 10.7); swing 5 runs, median 8.4 h (max 9.6).
+  - Week of 2026-11-30: no median yet. By 14:47 UTC on Tuesday 2026-12-01, GitHub had not created a scheduled nightly or swing run for Tuesday's slots, 13.8 h after the 01:00 slot; Monday has none. That is already longer than any delay recorded before.
+  - Today's 14:07 health-check slot had not started either. An external trigger stays documented but not set up (D6).

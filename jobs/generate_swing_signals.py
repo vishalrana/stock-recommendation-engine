@@ -319,6 +319,10 @@ def main() -> int:
     health["sec"]["refreshed_ciks"] = len(refresh)
 
     insider = None
+    # www.sec.gov connections pooled at the filing-index step sit idle through the ~20-minute SEC load; the
+    # runner's network can drop them silently, and reusing one hung for the 300 s read timeout (runs
+    # 46218128468, 46684670099, 46691244064). Drop the pool so the insider step reconnects.
+    sec._session.close()
     try:
         from scripts.build_insider_history import build as build_insider, PURCHASES
         q_start = date(session.year - 4, 1, 1)

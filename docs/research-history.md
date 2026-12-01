@@ -834,6 +834,10 @@ Sources: the live ranking from the cache the 2026-10-20 nightly saved (`Linux-da
 - **Fix:** `scripts/build_insider_history.py` reads 2026Q2 onward from the new path (`url_for`) and earlier quarters from the old one. No rule, threshold or parser changed.
 - **Scope:** the live job downloads any quarter it has not cached, so the next swing run adds 2026Q2 and Q3 to sleeve I's history for future runs. Past signals are not regenerated.
 - **Unchanged:** the portfolio study reads only 2006–2022 quarters, from the old path.
+- **Hang in the insider step (same day):** the next swing run (46691244064, on the fix) did not rebuild. The data-set download hit a 300 s read timeout from www.sec.gov before any quarter was read, as run 46684670099 had on the old code and run 46218128468 on 2026-11-29. The runs of 2026-11-28 and run 46215599553 were not affected.
+  - Each time, it was the first www.sec.gov request after the roughly 20-minute SEC filings load. The new path itself downloads in seconds (checked locally).
+  - Sleeve I failed closed on those runs and issued nothing. Its next complete run catches up the skipped session.
+  - The likely cause is a pooled www.sec.gov connection from the run's start, dropped silently while idle and then reused. `jobs/generate_swing_signals.py` now closes the shared SEC session's pooled connections before the insider step, so it reconnects. Connection handling only, no data or rule change.
 
 ## Operations: stopped schedules and swing ledger integrity (2026-11-28)
 

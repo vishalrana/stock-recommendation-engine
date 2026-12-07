@@ -1,6 +1,8 @@
-"""Workflow health check (scripts/workflow_health.py): cron slots, states, weekly runs, nightly, late starts."""
+"""Workflow health check (scripts/workflow_health.py): cron slots, states, weekly runs, and the last 10 sessions:
+unrecorded misses fail, recorded gaps and late sessions warn, the token expiry warns."""
 
 import datetime as dt
+import json
 import os
 import sys
 import unittest
@@ -103,61 +105,126 @@ class TestWeekly(unittest.TestCase):
 
 def scan_log(rows):
     client = mock.MagicMock()
-    client.table.return_value.select.return_value.eq.return_value.execute.return_value.data = rows
+    client.table.return_value.select.return_value.gte.return_value.lte.return_value.execute.return_value.data = rows
     return client
 
 
-class TestNightly(unittest.TestCase):
-    SESSION = dt.date(2026, 11, 27)
-    GH = FakeGitHub(runs={"nightly_scan.yml": [run(46127475496, "2026-11-28T08:47:52Z", updated="2026-11-28T09:00:00Z")]})
+S = [dt.date(2026, 11, d) for d in (20, 23, 24, 25, 27, 30)] + [dt.date(2026, 12, d) for d in (1, 2, 3, 4)]
+NOW = T("2026-12-07T14:10")
 
-    def test_success_names_its_run(self):
-        f, n = wh.check_nightly(scan_log([{"scan_date": "2026-11-27", "status": "success",
-                                            "created_at": "2026-11-28T08:56:44+00:00"}]), self.GH, self.SESSION)
-        self.assertEqual((f, n), ([], ["nightly: session 2026-11-27 success (run 46127475496)"]))
 
-    def test_missing_row_fails(self):
-        f, _ = wh.check_nightly(scan_log([]), self.GH, self.SESSION)
-        self.assertEqual(f, ["nightly: no scan_log row for session 2026-11-27"])
+def ok_row(s, **kw):
+    return dict({"scan_date": s.isoformat(), "status": "success", "created_at": f"{s + dt.timedelta(days=1)}T08:00:00+00:00",
+                 "updated_at": None, "error_message": None}, **kw)
 
-    def test_non_success_passes_only_when_documented(self):
-        gap = {"scan_date": "2026-11-27", "status": "stale_data", "created_at": "2026-11-29T10:00:00+00:00",
-               "error_message": "No nightly run: the scheduled workflow did not trigger. Forward-test gap; replay backfill run 46200000000."}
-        f, n = wh.check_nightly(scan_log([gap]), self.GH, self.SESSION)
+
+def scan(s, sl, decided_at=None):
+    return {"action": "SCAN", "sleeve": sl, "session_date": s.isoformat(), "run_id": 1,
+            "decided_at": decided_at or f"{s + dt.timedelta(days=1)}T09:00:00+00:00", "logged_at": "2026-12-07T06:00:00+00:00"}
+
+
+def full_ledger(skip=()):
+    return {s: [scan(s, sl) for sl in wh.SLEEVES if (s, sl) not in skip] for s in S}
+
+
+class TestSessions(unittest.TestCase):
+    def test_the_last_ten_sessions_past_their_deadline(self):
+        self.assertEqual(wh.checked_sessions(NOW), S)                          # Monday: Friday's deadline was Saturday 18:00
+        self.assertEqual(wh.checked_sessions(T("2026-12-05T17:00"))[-1], dt.date(2026, 12, 3))   # Friday's not yet due
+
+
+class TestMisses(unittest.TestCase):
+    def test_an_unrecorded_miss_two_sessions_back_fails(self):
+        rows = [ok_row(s) for s in S if s != dt.date(2026, 12, 2)]
+        f, w, _ = wh.check_nightly(scan_log(rows), S)
+        self.assertEqual(f, ["nightly: session 2026-12-02 has no scan_log row (an unrecorded miss)"])
+        ledger = full_ledger(skip={(dt.date(2026, 12, 2), "I")})                # the later sessions are all decided
+        f, w, _ = wh.check_swing(lambda s: ledger.get(s, []), S)
+        self.assertEqual(f, ["swing: session 2026-12-02 has no BUY decision or GAP line for sleeve(s) I (an unrecorded miss)"])
+        self.assertEqual(w, [])
+
+    def test_a_recorded_gap_is_a_warning_not_a_failure(self):
+        rows = [ok_row(s) if s != dt.date(2026, 12, 1) else ok_row(s, status="stale_data", error_message="Stale bars")
+                for s in S]
+        f, w, notes = wh.check_nightly(scan_log(rows), S)
         self.assertEqual(f, [])
-        self.assertIn("documented (run 46200000000)", n[0])
-        f, _ = wh.check_nightly(scan_log([dict(gap, error_message="stale")]), self.GH, self.SESSION)
-        self.assertEqual(f, ["nightly: session 2026-11-27 is stale_data with no run id to document it"])
+        self.assertEqual(w, ["nightly: session 2026-12-01 is a recorded gap (stale_data): Stale bars"])
+        ledger = full_ledger(skip={(dt.date(2026, 12, 3), sl) for sl in wh.SLEEVES})
+        ledger[dt.date(2026, 12, 3)] = [{"action": "GAP", "sleeve": sl, "session_date": "2026-12-03", "reason": "stale run",
+                                        "run_id": 2} for sl in wh.SLEEVES]
+        f, w, notes = wh.check_swing(lambda s: ledger.get(s, []), S)
+        self.assertEqual(f, [])
+        self.assertEqual(w, ["swing: session 2026-12-03 is a recorded gap for sleeve(s) T, E, N, P, I: stale run"])
+        self.assertEqual(notes[dt.date(2026, 12, 3)], "swing: decided -, gap TENPI")
+
+    def test_a_buy_line_is_a_decision_and_sells_are_not(self):
+        s = dt.date(2026, 12, 4)
+        lines = [{"action": "BUY", "sleeve": sl, "session_date": s.isoformat(), "logged_at": "2026-12-05T09:30:00+00:00"}
+                 for sl in "TENP"] + [{"action": "SELL", "sleeve": "I", "session_date": s.isoformat()}]
+        f, _, _ = wh.check_swing(lambda d: lines, [s])
+        self.assertEqual(f, ["swing: session 2026-12-04 has no BUY decision or GAP line for sleeve(s) I (an unrecorded miss)"])
+
+    def test_a_two_session_swing_catch_up_records_gaps_the_check_accepts(self):
+        """The swing job, last decided on 12-02, runs on 12-04's bars: BUYs for 12-04 only, GAP lines for 12-03."""
+        import tempfile
+        from jobs import generate_swing_signals as job
+        from src.swing import ledger as led
+        from src.trade_hygiene import SessionCalendar
+        cal = SessionCalendar()
+        own, job_last, last = dt.date(2026, 12, 2), dt.date(2026, 12, 2), dt.date(2026, 12, 4)
+        self.assertEqual(job.scan_window(own, job_last, last), (last, False))          # BUYs for 12-04 only
+        missed = job.missed_sessions(own, last, cal)
+        self.assertEqual(missed, [dt.date(2026, 12, 3)])
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(led, "LEDGER_DIR", tmp):
+            for sl in wh.SLEEVES:
+                for d in missed:
+                    led.record_marker(d, "GAP", sl, "99", reason=job.gap_reason(d, job_last, last, "99"))
+                led.record_marker(last, "SCAN", sl, "99", decided_at="2026-12-05T01:40:00+00:00", signals=0, issued=0)
+            read = lambda d: [json.loads(x) for x in open(os.path.join(tmp, f"{d}.jsonl"))] if os.path.exists(
+                os.path.join(tmp, f"{d}.jsonl")) else []
+            f, w, notes = wh.check_swing(read, [dt.date(2026, 12, 3), last])
+        self.assertEqual(f, [])
+        self.assertTrue(w[0].startswith("swing: session 2026-12-03 is a recorded gap for sleeve(s) T, E, N, P, I: "
+                                        "No BUY decision: no run processed this session"))
+        self.assertEqual(notes[last], "swing: decided TENPI, gap -")
 
 
-class TestLateStartsAndSummary(unittest.TestCase):
-    def test_late_start_is_a_warning(self):
-        gh = FakeGitHub(runs={"swing_signals.yml": [run(1, "2026-11-28T08:54:41Z"), run(2, "2026-11-28T06:00:00Z", event="workflow_dispatch")],
-                              "nightly_scan.yml": [run(3, "2026-11-28T08:47:52Z")]})
-        warns = wh.late_starts(gh, SCHEDULED, T("2026-11-28T14:07"))
-        self.assertEqual(warns, ["nightly_scan.yml: run 3 started 7.8 h after its Sat 01:00 UTC cron",
-                                 "swing_signals.yml: run 1 started 7.6 h after its Sat 01:20 UTC cron"])
+class TestDeadlineAndToken(unittest.TestCase):
+    def test_done_after_the_deadline_warns_whatever_ran_it(self):
+        s = dt.date(2026, 12, 2)
+        f, w, _ = wh.check_nightly(scan_log([ok_row(s, created_at="2026-12-02T22:45:44+00:00",
+                                                    updated_at="2026-12-03T19:05:00+00:00")]), [s])
+        self.assertEqual(w, ["nightly: session 2026-12-02 done at 2026-12-03 19:05 UTC, after its deadline (2026-12-03 18:00 UTC)"])
+        f, w, _ = wh.check_nightly(scan_log([ok_row(s, created_at="2026-12-02T22:45:44+00:00")]), [s])   # no updated_at
+        self.assertEqual(w, [])
+        lines = [scan(s, sl) for sl in "TENP"] + [scan(s, "I", decided_at="2026-12-04T09:00:00+00:00")]
+        f, w, _ = wh.check_swing(lambda d: lines, [s])
+        self.assertEqual(w, ["swing: session 2026-12-02 decided after its deadline (2026-12-03 18:00 UTC) for sleeve(s) I"])
 
-    def test_runs_pair_with_the_days_slots_in_creation_order(self):
-        # GitHub created both runs of 2026-11-27 after 04:00: the first is still the 01:00 slot's
-        runs = [run(10, "2026-11-27T13:38:07Z"), run(9, "2026-11-27T09:34:42Z"), run(8, "2026-11-26T09:19:28Z")]
-        pairs = {r["id"]: s for r, s in wh.slot_of_runs(runs, SCHEDULED["nightly_scan.yml"])}
-        self.assertEqual(pairs, {8: T("2026-11-26T01:00"), 9: T("2026-11-27T01:00"), 10: T("2026-11-27T04:00")})
-        # at 13:00 only run 10 is under 24 hours old; the whole UTC day still pairs it with the 04:00 slot
-        gh = FakeGitHub(runs={"nightly_scan.yml": runs})
-        self.assertEqual(wh.late_starts(gh, SCHEDULED, T("2026-11-28T13:00")),
-                         ["nightly_scan.yml: run 10 started 9.6 h after its Fri 04:00 UTC cron"])
+    def test_token_expiry_warns_from_14_days_before(self):
+        md = "- **External trigger**: `GH_DISPATCH_TOKEN` (fine-grained) expires 2027-03-07 (GitHub's header)."
+        self.assertIsNone(wh.token_expiry_warning(dt.date(2027, 2, 20), md))
+        self.assertIn("in 14 days", wh.token_expiry_warning(dt.date(2027, 2, 21), md))
+        self.assertIn("expired", wh.token_expiry_warning(dt.date(2027, 3, 8), md))
+        self.assertIn("no expiry date", wh.token_expiry_warning(dt.date(2027, 1, 1), "nothing here"))
 
     def test_a_check_that_cannot_run_fails_and_apprise_is_reported(self):
         gh = FakeGitHub(workflows=[{"id": 1, "path": f".github/workflows/{k}", "state": "active"} for k in SCHEDULED])
         broken = mock.MagicMock()
         broken.table.side_effect = RuntimeError("supabase down")
-        fails, warns, notes = wh.run_checks(gh, broken, T("2026-11-28T14:07"), dt.date(2026, 11, 27), SCHEDULED,
-                                            swing_processed=lambda s: None)
+
+        def no_ledger(d):
+            raise RuntimeError("no ref")
+        fails, warns, notes = wh.run_checks(gh, broken, NOW, S, SCHEDULED, no_ledger, "GH_DISPATCH_TOKEN expires 2027-03-07")
         self.assertTrue(any(f.startswith("nightly: the check could not run") for f in fails))
-        self.assertIn("swing: session 2026-11-27 has no processed marker", fails)
+        self.assertTrue(any(f.startswith("swing: the check could not run") for f in fails))
         with mock.patch.dict(os.environ, {"APPRISE_URLS": ""}):
             self.assertIn("APPRISE_URLS is not set", wh.notify("x", True))
+
+    def test_the_ledger_reader_treats_a_missing_file_as_empty(self):
+        self.assertEqual(wh.ledger_reader("HEAD")(dt.date(1999, 1, 4)), [])          # main holds no ledger/ files
+        with self.assertRaises(RuntimeError):
+            wh.ledger_reader("no-such-ref-xyz")(dt.date(1999, 1, 4))
 
 
 class TestDeadlineSession(unittest.TestCase):
@@ -179,28 +246,6 @@ class TestDeadlineSession(unittest.TestCase):
         self.assertEqual(wh.deadline_session(T("2026-11-29T02:07")), dt.date(2026, 11, 27))
         self.assertEqual(wh.deadline_session(T("2026-11-29T14:07")), dt.date(2026, 11, 27))
         self.assertEqual(wh.deadline_session(T("2026-11-28T18:00")), dt.date(2026, 11, 27))   # on the deadline
-
-
-class TestSwingMarker(unittest.TestCase):
-    def marker(self, rows):
-        client = mock.MagicMock()
-        client.table.return_value.select.return_value.execute.return_value.data = rows
-        return wh.swing_marker(client)
-
-    def test_processed_unless_stale_or_older(self):
-        s = dt.date(2026, 11, 27)
-        ok = [{"sleeve": "T", "details": {"last_session": "2026-11-27", "stale": False, "processed_session": "2026-11-27"}},
-              {"sleeve": "I", "details": {"last_session": "2026-11-27", "stale": False, "processed_session": "2026-11-25"}}]
-        self.assertEqual(self.marker(ok)(s), "swing_sleeve_status last_session; no BUY scan yet on it for sleeve(s) I")
-        self.assertIsNone(self.marker([{"sleeve": "T", "details": {"last_session": "2026-11-27", "stale": True}}])(s))
-        self.assertIsNone(self.marker([{"sleeve": "T", "details": {"last_session": "2026-11-25"}}])(s))
-
-    def test_a_later_session_counts(self):
-        # an on-time Tuesday check of Friday's session runs after Monday's swing
-        later = [{"sleeve": "T", "details": {"last_session": "2026-11-30", "stale": False, "processed_session": "2026-11-30"}}]
-        self.assertEqual(self.marker(later)(dt.date(2026, 11, 27)), "swing_sleeve_status last_session")
-        stale = [{"sleeve": "T", "details": {"last_session": "2026-11-30", "stale": True}}]
-        self.assertIsNone(self.marker(stale)(dt.date(2026, 11, 27)))
 
 
 if __name__ == "__main__":

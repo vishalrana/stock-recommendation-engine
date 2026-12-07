@@ -73,6 +73,22 @@ def record_ledger_entry(
     return entry
 
 
+def record_marker(session_date: date, action: str, sleeve: str, run_id: Optional[str], **fields: Any) -> Dict[str, Any]:
+    """Append a decision record to ledger/<session>.jsonl: SCAN (the sleeve made its BUY decision for the session,
+    with or without BUYs) or GAP (no BUY decision was or will be made for it). Neither is a signal: the consistency
+    check and the correction plan count BUY, SELL and CORRECTION lines only, and merge_ledger keeps one line per
+    (session, action, sleeve)."""
+    if action not in ("SCAN", "GAP"):
+        raise ValueError(f"record_marker: {action} is not SCAN or GAP")
+    os.makedirs(LEDGER_DIR, exist_ok=True)
+    now = datetime.now(timezone.utc).isoformat()
+    entry = {"timestamp": now, "logged_at": now, "session_date": session_date.isoformat(), "action": action,
+             "sleeve": sleeve, "run_id": run_id, **native(fields)}
+    with open(os.path.join(LEDGER_DIR, f"{session_date.isoformat()}.jsonl"), "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, default=str) + "\n")
+    return entry
+
+
 def sync_ledger_to_orphan_branch(
     session_date: date,
     branch_name: str = "signals-ledger",

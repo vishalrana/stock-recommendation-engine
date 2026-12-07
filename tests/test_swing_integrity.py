@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from datetime import date
 from types import SimpleNamespace
 
@@ -14,8 +15,8 @@ import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from jobs.generate_swing_signals import (blocked_until, ledger_key, processed_sessions, review_inputs, scan_window,
-                                         sessions_after, simulate_row)
+from jobs.generate_swing_signals import (blocked_until, gap_reason, ledger_key, missed_sessions, processed_sessions,
+                                         review_inputs, scan_window, sessions_after, simulate_row)
 from scripts.check_swing_ledger import differences, effective, expected
 from scripts.correct_swing_records import first_run_end, ledger_redates, plan, replay_book
 from scripts.merge_ledger import merge
@@ -50,19 +51,48 @@ class TestProcessedGuard(unittest.TestCase):
                                  **({"processed_session": processed[sl]} if sl in processed else {})}}
                 for sl in ("T", "E", "N", "P", "I")}
 
-    def test_a_rerun_of_a_processed_session_issues_nothing_but_a_skipped_sleeve_catches_up(self):
+    def test_a_rerun_of_a_processed_session_issues_nothing_but_a_skipped_sleeve_decides_it(self):
         last = date(2026, 11, 25)                                   # Thanksgiving: no new session on 11-27
         job_last, own = processed_sessions(self.rows(T="2026-11-25", I="2026-11-24"))
-        self.assertIsNone(scan_window(own["T"], job_last, last, CAL))             # T scanned 11-25 already
-        self.assertIsNone(scan_window(own["E"], job_last, last, CAL))             # rows before the marker: the job's session
-        self.assertEqual(scan_window(own["I"], job_last, last, CAL), (last, True))    # I was skipped: runs once, late
+        self.assertIsNone(scan_window(own["T"], job_last, last))                  # T scanned 11-25 already
+        self.assertIsNone(scan_window(own["E"], job_last, last))                  # rows before the marker: the job's session
+        self.assertEqual(scan_window(own["I"], job_last, last), (last, True))     # I was skipped: decides 11-25, late
+        self.assertEqual(missed_sessions(own["I"], last, CAL), [])                # nothing between 11-24 and 11-25
 
-    def test_a_new_session_runs_normally_and_a_lagging_sleeve_catches_up_from_its_own_session(self):
+    def test_buys_only_for_the_latest_session_and_gaps_for_the_ones_missed(self):
+        """D7 (2026-12-07): a lagging sleeve no longer catches up BUYs; its missed sessions get GAP lines."""
         job_last, own = processed_sessions(self.rows(I="2026-11-20"))
-        self.assertEqual(scan_window(own["T"], job_last, date(2026, 11, 27), CAL), (date(2026, 11, 27), False))
-        self.assertEqual(scan_window(own["I"], job_last, date(2026, 11, 27), CAL), (date(2026, 11, 23), False))
-        self.assertEqual(scan_window(date(2026, 10, 1), job_last, date(2026, 11, 27), CAL)[0],
-                         CAL.shift(date(2026, 11, 27), -5))           # at most 5 sessions back
+        last = date(2026, 11, 27)
+        self.assertEqual(scan_window(own["T"], job_last, last), (last, False))
+        self.assertEqual(scan_window(own["I"], job_last, last), (last, False))
+        self.assertEqual(missed_sessions(own["T"], last, CAL), [])                # T decided 11-25; 11-26 was a holiday
+        self.assertEqual(missed_sessions(own["I"], last, CAL), [date(2026, 11, 23), date(2026, 11, 24), date(2026, 11, 25)])
+        self.assertIn("skipped on the run that processed this session", gap_reason(date(2026, 11, 24), job_last, last, "7"))
+        self.assertIn("no run processed this session", gap_reason(date(2026, 11, 26), job_last, last, "7"))
+        self.assertEqual(missed_sessions(None, last, CAL), [])                    # a first run records nothing
+
+
+class TestDecisionLines(unittest.TestCase):
+    """SCAN and GAP lines record decisions, never signals: one line per (session, action, sleeve), and invisible to
+    the consistency check and the correction plan."""
+
+    def test_markers_are_written_once_and_never_counted(self):
+        from src.swing import ledger as led
+        with tempfile.TemporaryDirectory() as tmp:
+            new, branch = os.path.join(tmp, "new"), os.path.join(tmp, "branch")
+            with unittest.mock.patch.object(led, "LEDGER_DIR", new):
+                for _ in range(2):                                            # a re-run writes them again
+                    led.record_marker(date(2026, 12, 3), "GAP", "T", "11", reason="stale run")
+                    led.record_marker(date(2026, 12, 4), "SCAN", "T", "11", decided_at="2026-12-05T01:40:00+00:00",
+                                      signals=1, issued=1)
+                led.record_ledger_entry(date(2026, 12, 4), "BUY", "AAA", "T", 10.0, signal_date=date(2026, 12, 4))
+                with self.assertRaises(ValueError):
+                    led.record_marker(date(2026, 12, 4), "BUY", "T", "11")
+            self.assertEqual(merge(new, branch), {"appended": 3, "skipped": 2})
+            events = [json.loads(x) for f in sorted(os.listdir(branch)) for x in open(os.path.join(branch, f))]
+        self.assertEqual(sorted(e["action"] for e in events), ["BUY", "GAP", "SCAN"])
+        exp = expected([{"status": "open", "sleeve": "T", "ticker": "AAA", "signal_date": "2026-12-04"}])
+        self.assertEqual(differences(exp, effective(events)), [])            # only the BUY counts
 
 
 def asset(lows, closes):

@@ -2321,8 +2321,11 @@ def run_scan(
 
     if not dry_run:
         try:
+            # when this status was written (created_at keeps the first attempt); read by the health check's deadline
+            scan_log_row["updated_at"] = get_execution_timestamp_utc()
             logger.info("Logging scan to scan_log: %s", scan_log_row)
-            supabase.table("scan_log").upsert(scan_log_row, on_conflict="scan_date").execute()
+            write_with_missing_column_retry(lambda r: supabase.table("scan_log").upsert(r, on_conflict="scan_date").execute(),
+                                            scan_log_row, allowed_to_drop={"updated_at"})
             logger.info("Scan log recorded successfully.")
         except Exception as e:
             logger.error("Failed to record scan log: %s", e)

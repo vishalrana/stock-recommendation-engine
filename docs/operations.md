@@ -101,6 +101,8 @@ When it fails:
 
 GitHub starts scheduled runs late, and the delay kept growing: a median of 9.2 h in the week of 2026-11-23, then 16 to 21+ h, with some runs never started. That cost the BUY decisions of whole sessions (`docs/research-history.md`, "Operations: external trigger, coverage audit and gaps"). So Vercel's cron now starts the runs, and GitHub's own schedules stay as a fallback.
 
+**Status:** live since 2026-12-07. Production was redeployed with `CRON_SECRET` (`dpl_AEVD9U8zgX2EwSDpf9NnGGLh2FZm`, source `aae85f5`). The health job, run by hand at 13:55:11 UTC, logged `[cron health] workflow_health.yml: HTTP 204; token expires 2027-03-06 18:30:00 UTC` and dispatched run 47835831387 (success, OK).
+
 **Route.** `GET /cron/dispatch/<job>` on the Vercel app (`frontend/src/app/cron/dispatch/[job]/route.ts`; logic and tests in `frontend/src/lib/cron-dispatch.ts`, `frontend/tests/cron-dispatch.test.tsx`). It is not under `app/api`: `scripts/test_decommissioning_and_recommendation_isolation.py` keeps that folder, where the old unauthenticated routes lived, empty.
 - It accepts only Vercel's cron calls, which send `Authorization: Bearer <CRON_SECRET>`. Anything else gets 401. Without `CRON_SECRET` or `GH_DISPATCH_TOKEN` it dispatches nothing and answers 503.
 - It calls GitHub's `workflow_dispatch` with `GH_DISPATCH_TOKEN`, then logs each dispatch's HTTP status and the token's expiry header (`GitHub-Authentication-Token-Expiration`). It never logs the token.
@@ -121,13 +123,21 @@ GitHub starts scheduled runs late, and the delay kept growing: a median of 9.2 h
 
 **Secrets** (Vercel, project `stock-recommendation-engine`, type Secret, Production only). A deployment captures them when it builds: redeploy after changing either.
 - `GH_DISPATCH_TOKEN`: the fine-grained GitHub token `engine-dispatch`. It has access to this repository only, with Actions read and write and Metadata read. Its expiry is recorded in CLAUDE.md, and the health check warns 14 days before it. The app's Refresh button and its run-status check use it too (`frontend/src/app/actions.ts`).
-- `CRON_SECRET`: a random string, for example `openssl rand -hex 32`, without spaces or quotes. Add it in Vercel, Settings, Environment Variables (Production, Sensitive), or with `vercel env add CRON_SECRET production`, then redeploy.
+- `CRON_SECRET`: a random 64-hex value, generated in the browser and saved as a Secret (Production only). Nobody has the value, and nothing needs it besides Vercel's cron.
+
+**Run a job by hand:** Vercel, Schedules, Cron Jobs, the job's menu, Run. It calls the production route with the secret, so it dispatches real runs: `daily` the nightly (skipped if the session is already `success`) and the swing (its processed-session guard issues nothing twice), `saturday` the parity replay and the review. `health` is the safe one to test with.
+
+**Rotate `CRON_SECRET`** (if it may have leaked): replace the value in Vercel (Production, Secret) with a new random one, then redeploy. A deployment keeps the copy it was built with, so the old value works until the new deployment is live. Then run `health` by hand and check for `HTTP 204` in the function log.
 
 **Rotate the token** (before its expiry, or at once if it leaks):
 1. GitHub, Settings, Developer settings, Fine-grained tokens: generate a new token with the same settings (this repository only; Actions read and write; Metadata read).
 2. Vercel: replace `GH_DISPATCH_TOKEN` (Production, Secret) and redeploy.
 3. Check the next dispatch: the function log shows `HTTP 204` and the new expiry. A run-status check from the app also works, and is read-only.
-4. Record the new expiry in CLAUDE.md. Revoke the old token in GitHub.
+4. Record the new expiry in CLAUDE.md from the function log (GitHub's header), as "expires YYYY-MM-DD HH:MM UTC" on the `GH_DISPATCH_TOKEN` line: the health check reads the date right after "expires" (`TOKEN_EXPIRY`). Revoke the old token in GitHub.
+
+**Deployment Protection.** The project uses Vercel Authentication with Standard Protection, which protects everything except production domains. So Vercel's cron calls to production are not blocked, and the production domain is public. Deployment URLs and previews answer 302 to Vercel's login. The app has no login of its own: anyone with the production URL can mark an idea removed or dispatch a Refresh. The owner accepted this on 2026-12-07 (CLAUDE.md, open items).
+
+**Vercel "legacy" label.** Vercel now labels Cron Jobs "legacy", to be migrated to Schedules later. Existing cron jobs keep running, so nothing changes now. After a migration, check that the three jobs and their schedules are still there and that a hand-run `health` still logs `HTTP 204`.
 
 **Turn the trigger off:** remove the `crons` entries from `frontend/vercel.json`, or disable them in the Vercel project's Cron Jobs settings, and redeploy. GitHub's crons keep running. If the trigger goes for good, revoke `GH_DISPATCH_TOKEN` and move the app's Refresh button to another token first.
 

@@ -1,28 +1,33 @@
 """
-Workflow health check (.github/workflows/workflow_health.yml, daily 14:07 UTC, before the US open)
+Workflow health check (.github/workflows/workflow_health.yml: GitHub cron 14:07 UTC, and the Vercel
+trigger's health job, 14:10 UTC)
 ===================================================================================================
-Fails, so GitHub emails the owner, and writes a job summary when:
+A session S is due by its deadline, 18:00 UTC the day after S. Each run checks the last 10 sessions whose
+deadline has passed (CHECKED_SESSIONS). It fails, so GitHub emails the owner, and writes a job summary when:
   - a scheduled workflow is not active. GitHub disables a public repo's scheduled workflows after
     60 days without activity (disabled_inactivity): those are re-enabled through the API and still
     reported. One disabled by hand (disabled_manually) is reported and never re-enabled;
-  - the checked session has no successful nightly in scan_log, and no non-success row documented with
-    a run id. The checked session is the latest whose deadline has passed: the nightly and swing for
-    session S are due by 18:00 UTC the day after S. The check starts hours late, often before that
-    day's nightly and swing have run, so the run's own latest completed session would fail for no reason;
-  - the swing job has not processed the checked session or a later one (its per-session marker);
+  - a checked session has an unrecorded miss:
+      Ideas: no scan_log row at all (a non-success row is a recorded gap);
+      swing: a sleeve with neither a BUY decision (a SCAN or BUY line in ledger/<S>.jsonl on the
+      signals-ledger branch) nor a GAP line. A later session's processing never counts for S;
   - a weekly run is missing at the next day's check: Saturday's parity replay and forward-test review,
     Sunday's earnings refresh and cache-tools run (on a month's first Sunday, the rebuild must have run
     and passed).
-It warns, without failing, when a nightly or swing run started more than 6 hours after its cron.
+It warns, without failing, on recorded gaps; when a session's nightly or swing was not done by its
+deadline, whatever triggered the run (scan_log updated_at, else created_at; the SCAN line's decided_at);
+and from 14 days before the GH_DISPATCH_TOKEN expiry recorded in CLAUDE.md.
 With APPRISE_URLS set, the same text also goes out through Apprise.
 """
 
 import datetime as dt
 import glob
+import json
 import os
 import re
+import subprocess
 import sys
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import requests
 import yaml
@@ -33,10 +38,12 @@ sys.path.insert(0, PROJECT_ROOT)
 UTC = dt.timezone.utc
 REPO = os.environ.get("GITHUB_REPOSITORY", "vishalrana/stock-recommendation-engine")
 WEEKLY = ("parity_replay.yml", "refresh_earnings.yml", "price_refresh_timing.yml", "forward_test_review.yml")
-LATE_CHECKED = ("nightly_scan.yml", "swing_signals.yml")
-LATE_START = dt.timedelta(hours=6)
 DEADLINE = dt.time(18, 0)   # UTC, on the calendar day after the session
-RUN_ID = re.compile(r"\b\d{10,12}\b")
+CHECKED_SESSIONS = 10
+SLEEVES = ("T", "E", "N", "P", "I")
+LEDGER_REF = "origin/signals-ledger"
+TOKEN_WARN_DAYS = 14
+TOKEN_EXPIRY = re.compile(r"GH_DISPATCH_TOKEN[^\n]*?expires (\d{4}-\d{2}-\d{2})")
 
 
 def deadline_session(now: dt.datetime) -> dt.date:
@@ -48,6 +55,22 @@ def deadline_session(now: dt.datetime) -> dt.date:
         while not is_nyse_session(s):
             s -= dt.timedelta(days=1)
     return s
+
+
+def checked_sessions(now: dt.datetime, n: int = CHECKED_SESSIONS) -> List[dt.date]:
+    """The last n NYSE sessions whose deadline has passed, oldest first."""
+    from src.utils.market_date import is_nyse_session
+    out = [deadline_session(now)]
+    while len(out) < n:
+        s = out[-1] - dt.timedelta(days=1)
+        while not is_nyse_session(s):
+            s -= dt.timedelta(days=1)
+        out.append(s)
+    return out[::-1]
+
+
+def deadline_of(session: dt.date) -> dt.datetime:
+    return dt.datetime.combine(session + dt.timedelta(days=1), DEADLINE, UTC)
 
 
 def crons(root: str = PROJECT_ROOT) -> Dict[str, List[str]]:
@@ -149,76 +172,93 @@ def check_weekly(gh, scheduled: Dict[str, List[str]], now: dt.datetime) -> List[
     return fails
 
 
-def nightly_run_for(gh, created_at: dt.datetime) -> Optional[int]:
-    """The nightly run whose span holds a scan_log row's write time."""
-    for r in gh.runs("nightly_scan.yml", created_at - dt.timedelta(hours=3)):
-        start, end = _ts(r.get("run_started_at") or r["created_at"]), _ts(r["updated_at"])
-        if start <= created_at <= end:
-            return r["id"]
-    return None
+def _when(value: Optional[str]) -> Optional[dt.datetime]:
+    return _ts(value) if value else None
 
 
-def check_nightly(client, gh, session: dt.date) -> Tuple[List[str], List[str]]:
-    """(fails, notes) for the session's scan_log row: success, or a non-success documented with a run id."""
-    rows = (client.table("scan_log").select("scan_date,status,created_at,error_message")
-            .eq("scan_date", session.isoformat()).execute().data or [])
-    if not rows:
-        return [f"nightly: no scan_log row for session {session}"], []
-    row = max(rows, key=lambda r: r["created_at"])
-    run = nightly_run_for(gh, _ts(row["created_at"]))
-    if row["status"] == "success":
-        return [], [f"nightly: session {session} success (run {run or 'not found'})"]
-    cited = RUN_ID.search(row.get("error_message") or "")
-    if run or cited:
-        return [], [f"nightly: session {session} {row['status']}, documented (run {run or cited.group(0)}): "
-                    f"{(row.get('error_message') or '')[:200]}"]
-    return [f"nightly: session {session} is {row['status']} with no run id to document it"], []
+def check_nightly(client, sessions: Sequence[dt.date]) -> Tuple[List[str], List[str], Dict[dt.date, str]]:
+    """(fails, warns, notes per session) from scan_log: success; a not-success row is a recorded gap (a warning);
+    no row is an unrecorded miss. A success written after the session's deadline warns."""
+    rows = (client.table("scan_log").select("*").gte("scan_date", sessions[0].isoformat())
+            .lte("scan_date", sessions[-1].isoformat()).execute().data or [])
+    by = {str(r["scan_date"])[:10]: r for r in rows}
+    fails, warns, notes = [], [], {}
+    for s in sessions:
+        r = by.get(s.isoformat())
+        if r is None:
+            fails.append(f"nightly: session {s} has no scan_log row (an unrecorded miss)")
+            notes[s] = "nightly: no row"
+        elif r["status"] != "success":
+            warns.append(f"nightly: session {s} is a recorded gap ({r['status']}): {(r.get('error_message') or '')[:160]}")
+            notes[s] = f"nightly: {r['status']}"
+        else:
+            done = _when(r.get("updated_at")) or _when(r.get("created_at"))
+            if done is not None and done > deadline_of(s):
+                warns.append(f"nightly: session {s} done at {done:%Y-%m-%d %H:%M} UTC, after its deadline "
+                             f"({deadline_of(s):%Y-%m-%d %H:%M} UTC)")
+            notes[s] = "nightly: success"
+    return fails, warns, notes
 
 
-def slot_of_runs(runs: List[dict], cron_list: List[str]) -> List[Tuple[dict, dt.datetime]]:
-    """Each schedule run paired with the cron slot it fired for. GitHub does not record the slot and now
-    creates every nightly run after 04:00 UTC, so "the latest slot before it" would date both of a day's
-    runs to 04:00: runs are paired with that UTC day's slots in creation order (the extra ones with the last)."""
-    out, by_day = [], {}
-    for r in sorted((r for r in runs if r["event"] == "schedule"), key=lambda r: r["created_at"]):
-        by_day.setdefault(_ts(r["created_at"]).date(), []).append(r)
-    for day, day_runs in by_day.items():
-        end = dt.datetime.combine(day, dt.time(23, 59), UTC)
-        slots = sorted({t for t in (last_fire(c, end) for c in cron_list) if t.date() == day})
-        for i, r in enumerate(day_runs):
-            if slots:
-                out.append((r, slots[min(i, len(slots) - 1)]))
-    return out
+def ledger_reader(ref: str = LEDGER_REF) -> Callable[[dt.date], List[dict]]:
+    """A session's ledger lines on the signals-ledger branch ([] when the session has no file)."""
+    def read(session: dt.date) -> List[dict]:
+        p = subprocess.run(["git", "show", f"{ref}:ledger/{session.isoformat()}.jsonl"], capture_output=True,
+                           text=True, encoding="utf-8", cwd=PROJECT_ROOT)
+        if p.returncode != 0:
+            if "does not exist in" in p.stderr:
+                return []
+            raise RuntimeError(f"git show {ref}: {p.stderr.strip()[:200]}")
+        return [json.loads(line) for line in p.stdout.splitlines() if line.strip()]
+    return read
 
 
-def swing_marker(client) -> Callable[[dt.date], Optional[str]]:
-    """The swing job's processed marker: every run writes swing_sleeve_status.details.last_session (with
-    stale=true when SPY's bar is old), and processed_session per sleeve, even when it issues nothing.
-    A check that starts on time sees the next session's run already done, so a later session counts.
-    shortcut: the table keeps only the latest session, so a session the job skipped entirely is caught only
-    by a check that runs before the next session's swing; a per-session swing record would close that."""
-    def processed(session: dt.date) -> Optional[str]:
-        s = session.isoformat()
-        rows = client.table("swing_sleeve_status").select("sleeve,details").execute().data or []
-        if not any(((r.get("details") or {}).get("last_session") or "") >= s
-                   and not (r.get("details") or {}).get("stale") for r in rows):
-            return None
-        lag = sorted(r["sleeve"] for r in rows if ((r.get("details") or {}).get("processed_session") or s) < s)
-        return "swing_sleeve_status last_session" + (f"; no BUY scan yet on it for sleeve(s) {', '.join(lag)}" if lag else "")
-    return processed
+def check_swing(read_ledger: Callable[[dt.date], List[dict]], sessions: Sequence[dt.date]
+                ) -> Tuple[List[str], List[str], Dict[dt.date, str]]:
+    """(fails, warns, notes per session) from each session's own ledger file: every sleeve needs a BUY decision
+    (a SCAN line, or a BUY line) or a GAP line; neither is an unrecorded miss. A decision made after the
+    session's deadline (SCAN decided_at, else the line's logged_at) warns."""
+    fails, warns, notes = [], [], {}
+    for s in sessions:
+        decided: Dict[str, Optional[dt.datetime]] = {}
+        gaps: Dict[str, str] = {}
+        for e in read_ledger(s):
+            sl, action = e.get("sleeve"), e.get("action")
+            if sl not in SLEEVES:
+                continue
+            if action in ("SCAN", "BUY"):
+                t = (_when(e.get("decided_at")) if action == "SCAN" else None) or _when(e.get("logged_at"))
+                prev = decided.get(sl)
+                decided[sl] = t if prev is None else (min(prev, t) if t is not None else prev)
+            elif action == "GAP":
+                gaps.setdefault(sl, e.get("reason") or "")
+        missing = [sl for sl in SLEEVES if sl not in decided and sl not in gaps]
+        gap_only = [sl for sl in SLEEVES if sl not in decided and sl in gaps]
+        late = [sl for sl, t in decided.items() if t is not None and t > deadline_of(s)]
+        if missing:
+            fails.append(f"swing: session {s} has no BUY decision or GAP line for sleeve(s) {', '.join(missing)} "
+                         f"(an unrecorded miss)")
+        if gap_only:
+            warns.append(f"swing: session {s} is a recorded gap for sleeve(s) {', '.join(gap_only)}: {gaps[gap_only[0]][:160]}")
+        if late:
+            warns.append(f"swing: session {s} decided after its deadline ({deadline_of(s):%Y-%m-%d %H:%M} UTC) "
+                         f"for sleeve(s) {', '.join(sorted(late))}")
+        notes[s] = (f"swing: decided {''.join(sl for sl in SLEEVES if sl in decided) or '-'}, "
+                    f"gap {''.join(gap_only) or '-'}" + (f", missing {''.join(missing)}" if missing else ""))
+    return fails, warns, notes
 
 
-def late_starts(gh, scheduled: Dict[str, List[str]], now: dt.datetime) -> List[str]:
-    """Warnings: scheduled nightly and swing runs of the last day that started over 6 hours after their cron."""
-    warns = []
-    day_start = dt.datetime.combine((now - dt.timedelta(days=1)).date(), dt.time(0), UTC)   # whole UTC days
-    for name in LATE_CHECKED:
-        for r, slot in slot_of_runs(gh.runs(name, day_start), scheduled.get(name, [])):
-            delay = _ts(r["created_at"]) - slot
-            if delay > LATE_START and _ts(r["created_at"]) > now - dt.timedelta(days=1):   # each run once
-                warns.append(f"{name}: run {r['id']} started {delay.total_seconds() / 3600:.1f} h "
-                             f"after its {slot:%a %H:%M} UTC cron")
-    return warns
+def token_expiry_warning(today: dt.date, claude_md: str) -> Optional[str]:
+    """A warning from TOKEN_WARN_DAYS before the GH_DISPATCH_TOKEN expiry recorded in CLAUDE.md."""
+    m = TOKEN_EXPIRY.search(claude_md)
+    if not m:
+        return "GH_DISPATCH_TOKEN: no expiry date recorded in CLAUDE.md"
+    expiry = dt.date.fromisoformat(m.group(1))
+    left = (expiry - today).days
+    if left > TOKEN_WARN_DAYS:
+        return None
+    return (f"GH_DISPATCH_TOKEN expires on {expiry} ({'expired' if left < 0 else f'in {left} days'}): rotate it "
+            f"(docs/operations.md, External trigger)")
 
 
 def notify(text: str, failed: bool) -> str:
@@ -234,8 +274,8 @@ def notify(text: str, failed: bool) -> str:
     return "Apprise: sent." if ok else "Apprise: sending failed."
 
 
-def run_checks(gh, client, now: dt.datetime, session: dt.date, scheduled: Dict[str, List[str]],
-               swing_processed: Callable[[dt.date], Optional[str]]) -> Tuple[List[str], List[str], List[str]]:
+def run_checks(gh, client, now: dt.datetime, sessions: Sequence[dt.date], scheduled: Dict[str, List[str]],
+               read_ledger: Callable[[dt.date], List[dict]], claude_md: str) -> Tuple[List[str], List[str], List[str]]:
     """(fails, warns, notes). A check that cannot run is a failure (fail closed)."""
     fails, warns, notes = [], [], []
     for name, fn in (("workflow states", lambda: check_states(gh, scheduled)),
@@ -244,30 +284,29 @@ def run_checks(gh, client, now: dt.datetime, session: dt.date, scheduled: Dict[s
             fails += fn()
         except Exception as e:
             fails.append(f"{name}: the check could not run ({type(e).__name__}: {e})")
-    try:
-        f, n = check_nightly(client, gh, session)
-        fails += f
-        notes += n
-    except Exception as e:
-        fails.append(f"nightly: the check could not run ({type(e).__name__}: {e})")
-    try:
-        marker = swing_processed(session)
-        if marker:
-            notes.append(f"swing: session {session} processed ({marker})")
-        else:
-            fails.append(f"swing: session {session} has no processed marker")
-    except Exception as e:
-        fails.append(f"swing: the check could not run ({type(e).__name__}: {e})")
-    try:
-        warns += late_starts(gh, scheduled, now)
-    except Exception as e:
-        warns.append(f"late starts: the check could not run ({type(e).__name__}: {e})")
+    per: Dict[dt.date, List[str]] = {s: [] for s in sessions}
+    for name, fn in (("nightly", lambda: check_nightly(client, sessions)),
+                     ("swing", lambda: check_swing(read_ledger, sessions))):
+        try:
+            f, w, n = fn()
+            fails += f
+            warns += w
+            for s, x in n.items():
+                per[s].append(x)
+        except Exception as e:
+            fails.append(f"{name}: the check could not run ({type(e).__name__}: {e})")
+    w = token_expiry_warning(now.date(), claude_md)
+    if w:
+        warns.append(w)
+    notes += [f"{s}: {'; '.join(per[s])}" for s in sessions if per[s]]
     return fails, warns, notes
 
 
-def summary(now: dt.datetime, session: dt.date, fails: List[str], warns: List[str], notes: List[str], sent: str) -> str:
+def summary(now: dt.datetime, sessions: Sequence[dt.date], fails: List[str], warns: List[str], notes: List[str],
+            sent: str) -> str:
     lines = [f"### Workflow health {now:%Y-%m-%d %H:%M} UTC: {'FAILED' if fails else 'OK'}", "",
-             f"Session checked: {session} (the latest whose nightly and swing were due by 18:00 UTC the next day).", ""]
+             f"Sessions checked: {sessions[0]} to {sessions[-1]} (the last {len(sessions)} whose deadline, 18:00 UTC "
+             f"the next day, has passed).", ""]
     for title, items in (("Failures", fails), ("Warnings (no failure)", warns), ("Checked", notes)):
         if items:
             lines += [f"**{title}**", ""] + [f"- {x}" for x in items] + [""]
@@ -279,12 +318,14 @@ def main() -> int:
     load_dotenv(os.path.join(PROJECT_ROOT, ".env"))
     from jobs.supabase_client import get_client
     now = dt.datetime.now(UTC)
-    session = deadline_session(now)
+    sessions = checked_sessions(now)
     gh, client = GitHub(os.environ.get("GITHUB_TOKEN")), get_client()
-    fails, warns, notes = run_checks(gh, client, now, session, crons(), swing_processed=swing_marker(client))
-    text = summary(now, session, fails, warns, notes, "")
+    with open(os.path.join(PROJECT_ROOT, "CLAUDE.md"), encoding="utf-8") as f:
+        claude_md = f.read()
+    fails, warns, notes = run_checks(gh, client, now, sessions, crons(), ledger_reader(), claude_md)
+    text = summary(now, sessions, fails, warns, notes, "")
     sent = notify(text, bool(fails)) if (fails or warns) else "No failures or warnings: no message sent."
-    text = summary(now, session, fails, warns, notes, sent)
+    text = summary(now, sessions, fails, warns, notes, sent)
     print(text)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:

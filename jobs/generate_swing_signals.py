@@ -14,7 +14,9 @@ run_book() for the latest session, simulate_swing_trade() for open signals.
   4. Reconcile open signals (stop / target / rule exits; pending SELLs decided at tonight's close).
   5. New signals per sleeve in its mode from config/swing_sleeves.json (LIVE on U1, LIVE-SP500 on
      current S&P 500 members, SHADOW tracked on U1 and never alerted). The combined live book holds
-     one open signal per ticker, priority E > I > N > P > T.
+     one open signal per ticker, priority E > I > N > P > T. BUYs are decided for the latest session
+     only: each sleeve's decision is a SCAN line in that session's ledger file, and every earlier
+     session it never decided (a missed run, stale data, a skipped sleeve) gets a GAP line instead.
   6. Supabase (swing_signals, swing_ledger, swing_events, swing_sleeve_status), ledger/*.jsonl,
      Apprise alerts (APPRISE_URLS) for LIVE sleeves only.
 """
@@ -38,7 +40,7 @@ os.environ.setdefault("SKIP_NLP", "true")
 
 from src.swing.engine import build_context, run_book  # noqa: E402
 from src.swing.exits import max_holding_sessions_for_sleeve, simulate_swing_trade  # noqa: E402
-from src.swing.ledger import native, record_ledger_entry  # noqa: E402
+from src.swing.ledger import native, record_ledger_entry, record_marker  # noqa: E402
 from src.swing.rules import SLEEVE_PRIORITY  # noqa: E402
 from src.outcome.outcome_calculator import rebase_levels  # noqa: E402
 
@@ -53,7 +55,6 @@ SLEEVE_NAMES = {"T": "Trend", "E": "Earnings reaction", "N": "Catalyst gap", "P"
                 "I": "Insider cluster buying"}
 LIVE_MODES = ("LIVE", "LIVE-SP500")
 PANEL_SESSIONS = 800
-CATCH_UP_SESSIONS = 5   # a sleeve skipped for incomplete data catches up at most this many sessions
 
 
 def sessions_after(a: date, b: date, cal) -> int:
@@ -90,16 +91,31 @@ def processed_sessions(status_rows: Dict[str, Dict[str, Any]]) -> Tuple[Optional
     return job_last, own
 
 
-def scan_window(own: Optional[date], job_last: Optional[date], last_bar: date, cal) -> Optional[Tuple[date, bool]]:
-    """(first session to scan, re-run) for one sleeve, or None when it already scanned last_bar (no BUYs
-    twice for a session). A sleeve that missed sessions the job processed (skipped for incomplete data, as I
-    without insider data) catches up from the session after its own, at most CATCH_UP_SESSIONS back."""
+def scan_window(own: Optional[date], job_last: Optional[date], last_bar: date) -> Optional[Tuple[date, bool]]:
+    """(the session to scan, re-run) for one sleeve, or None when it already scanned last_bar (no BUYs twice for
+    a session). BUYs are decided for the latest session only; the earlier sessions a sleeve missed get GAP lines
+    (missed_sessions), never a late BUY: their next-open fills had passed (user decision D7, 2026-12-07)."""
     if own is not None and own >= last_bar:
         return None
-    first = last_bar
-    if own is not None and job_last is not None and own < job_last:
-        first = max(cal.shift(own, 1), cal.shift(last_bar, -CATCH_UP_SESSIONS))
-    return first, job_last is not None and job_last >= last_bar
+    return last_bar, job_last is not None and job_last >= last_bar
+
+
+def missed_sessions(own: Optional[date], last_bar: date, cal) -> List[date]:
+    """Sessions after the sleeve's last BUY decision and before last_bar: none was or will be made for them."""
+    out: List[date] = []
+    s = cal.shift(own, 1) if own is not None else last_bar
+    while s < last_bar and len(out) < 400:
+        out.append(s)
+        s = cal.shift(s, 1)
+    return out
+
+
+def gap_reason(s: date, job_last: Optional[date], last_bar: date, run_id: Optional[str]) -> str:
+    if job_last is not None and s <= job_last:
+        why = "the sleeve was skipped on the run that processed this session (incomplete inputs, e.g. insider data)"
+    else:
+        why = "no run processed this session before the next one; its exits were reconciled later"
+    return f"No BUY decision: {why}. Run {run_id} processed {last_bar}. Forward-test gap; no backfill."
 
 
 def simulate_row(r: Dict[str, Any], a, ctx):
@@ -472,6 +488,8 @@ def main() -> int:
     new_rows: List[Dict[str, Any]] = []
     job_last, own = processed_sessions(status_rows)
     ran: Dict[str, date] = {}
+    run_id = os.environ.get("GITHUB_RUN_ID")
+    gaps: Dict[str, List[date]] = {}
     if not stale:
         closed_now = {s["id"] for s in sells if s["fill"] is not None}
         still_open = {(r["sleeve"], r["ticker"]) for r in open_rows if r["id"] not in closed_now}
@@ -481,10 +499,14 @@ def main() -> int:
         by_sleeve = {}
         for sl in SLEEVES:
             mode = cfg[sl]["status"]
+            # Sessions this sleeve never decided (missed runs, stale data, a skipped sleeve): GAP lines, never BUYs
+            gaps[sl] = missed_sessions(own[sl], last_bar, ctx.cal)
+            for s in gaps[sl]:
+                record_marker(s, "GAP", sl, run_id, reason=gap_reason(s, job_last, last_bar, run_id))
             if sl == "I" and not health.get("insider_complete"):
                 logger.warning("Sleeve I: insider data incomplete, no signals tonight.")
                 continue
-            win = scan_window(own[sl], job_last, last_bar, ctx.cal)
+            win = scan_window(own[sl], job_last, last_bar)
             if win is None:
                 logger.info("Sleeve %s already scanned session %s: no new signals.", sl, last_bar)
                 health[f"sleeve_{sl}"] = {"mode": mode, "already_processed": last_bar.isoformat()}
@@ -495,7 +517,7 @@ def main() -> int:
             ran[sl] = last_bar
             by_sleeve[sl] = (mode, res["signals"], res["funnel"], rerun)
             health[f"sleeve_{sl}"] = {"mode": mode, "signals": len(res["signals"]), "funnel": res["funnel"],
-                                      **({"from": first.isoformat()} if first < last_bar else {}), **({"rerun": True} if rerun else {})}
+                                      **({"rerun": True} if rerun else {})}
         live_tickers = {r["ticker"] for r in open_rows if r.get("mode") in LIVE_MODES}
         for sl in SLEEVE_PRIORITY:                            # combined live book: E > I > N > P > T
             if sl not in by_sleeve:
@@ -504,8 +526,8 @@ def main() -> int:
             for s in sigs:
                 if (sl, s.ticker, s.signal_date.isoformat()) in issued_keys:     # never issue a signal twice
                     continue
-                # issued after the run that processed its session (a catch-up or a holiday re-run): late
-                late = {"late": True, "logged_at": now} if (rerun or s.signal_date < last_bar) else {}
+                # issued after a run had already processed its session (a skipped sleeve or a holiday re-run): late
+                late = {"late": True, "logged_at": now} if rerun else {}
                 if mode in LIVE_MODES:
                     if s.ticker in live_tickers:
                         continue
@@ -527,6 +549,9 @@ def main() -> int:
                 issued_keys.add((sl, s.ticker, s.signal_date.isoformat()))
                 record_ledger_entry(s.signal_date, "BUY", s.ticker, sl, s.entry_signal_close, signal_date=s.signal_date,
                                     details={"mode": mode, "stop_loss": s.stop_loss, "target": s.target, **late})
+        for sl, (mode, sigs, _, _) in by_sleeve.items():      # the BUY decision itself, with or without BUYs
+            record_marker(last_bar, "SCAN", sl, run_id, decided_at=now, signals=len(sigs),
+                          issued=sum(1 for r in new_rows if r["sleeve"] == sl))
         for row in new_rows:
             if client is not None:
                 client.table("swing_signals").upsert(native(row), on_conflict="sleeve,ticker,signal_date").execute()
@@ -582,6 +607,11 @@ def main() -> int:
         os.makedirs(os.path.dirname(STATE), exist_ok=True)
         json.dump({"last_session": session.isoformat()}, open(STATE, "w"))
     health["new_signals"] = {"live": len(live_buys), "shadow": len(new_rows) - len(live_buys)}
+    by_gap: Dict[date, List[str]] = defaultdict(list)
+    for sl, ds in gaps.items():
+        for d in ds:
+            by_gap[d].append(sl)
+    health["gaps"] = {d.isoformat(): sls for d, sls in sorted(by_gap.items())}
     health["late_sells"] = sum(1 for s in sells if s.get("late"))
     health["late_buys"] = sum(1 for r in new_rows if (r.get("details") or {}).get("late_buy"))
     if os.environ.get("GITHUB_STEP_SUMMARY"):
@@ -594,6 +624,8 @@ def main() -> int:
                 f"- SELLs logged late: {health['late_sells']}; BUYs logged late: {health['late_buys']}",
                 f"- Sleeves that had already scanned {last_bar}: "
                 + (", ".join(sl for sl in SLEEVES if (health.get(f'sleeve_{sl}') or {}).get('already_processed')) or "none"),
+                "- Earlier sessions without a BUY decision (GAP lines, no late BUYs): "
+                + ("; ".join(f"{d} ({', '.join(sls)})" for d, sls in health["gaps"].items()) or "none"),
                 f"- New signals: {len(new_rows)}", ""]) + "\n")
     print("::notice title=Swing provider health::" + json.dumps(health, default=str)[:3500])
     logger.info("Swing signals done: %s", json.dumps(health, default=str)[:2000])

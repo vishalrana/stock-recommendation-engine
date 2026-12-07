@@ -74,12 +74,13 @@ Get the maths and recommendation logic right first. Do not add complexity for it
 - **Swing signals** (`swing_signals.yml`, 01:20 UTC Tue–Sat): all five sleeves T, E, N, P and I are **SHADOW**. The pre-registered 2008–2022 holdout (run 38436737951) failed P1 for every sleeve, so they are shown under "Not validated - do not trade" and never alerted. The records were corrected on 2026-11-28: 466 duplicates and re-entries voided, 9 reopened and 16 exits changed on rebased levels (plan run 46156151999; backup `backups/swing_20261128T150843Z/`; append-only CORRECTION lines in the ledger). Every run ends with a ledger consistency check. A replay of signals from 2026-10-13 to 2026-11-27 (runs 46218128468 and 46215599553; report only) differs from the corrected live book in three ways: book cascades, the failed run of session 2026-10-30 (41178793179), and sleeve I's nights with incomplete insider data. BUYs are decided for the latest session only. Each sleeve's decision is a SCAN line in that session's ledger file, and every session it never decided gets a GAP line (#93, D7). These are recorded back to 2026-10-19 (ledger commit `69b7f8a`): no decisions on 2026-10-30, 12-01 and 12-03 (all sleeves), nor for sleeve I on 11 sessions (9 SEC read-timeout hangs, fixed by #91; 2 incomplete Form 4 days).
 - **Monitoring and the external trigger**:
   - GitHub creates scheduled runs late and drops some: 16–21+ h late from 2026-12-01 (median 9.2 h in the week of 2026-11-23). Sessions 2026-12-01 and 2026-12-03 lost their swing BUY decisions, and 2026-12-01 its Ideas scan.
-  - External trigger (user decision D6, #94): Vercel cron calls `/cron/dispatch/<job>` (`frontend/vercel.json`, UTC, fired within the hour):
+  - External trigger (user decision D6, #94), **live since 2026-12-07**: Vercel cron calls `/cron/dispatch/<job>` (`frontend/vercel.json`, UTC, fired within the hour):
     - daily `5 1 * * 2-6`: the nightly with `skip_if_done`, then the swing;
     - health `10 14 * * *`;
     - saturday `20 12 * * 6`: the parity replay and the forward-test review.
   - GitHub's crons stay as a fallback.
-  - The trigger and the app's Refresh button use `GH_DISPATCH_TOKEN` (fine-grained `engine-dispatch`: this repo only, Actions read and write, a Vercel Secret, Production) only, and it expires 2027-03-07 (the token's settings; GitHub's expiry header not read yet).
+  - `CRON_SECRET` is a Vercel Secret (Production). Production was redeployed with it (`dpl_AEVD9U8zgX2EwSDpf9NnGGLh2FZm`, source `aae85f5`). The health job, run by hand at 13:55 UTC, dispatched run 47835831387 (success, OK).
+  - The trigger and the app's Refresh button use `GH_DISPATCH_TOKEN` (fine-grained `engine-dispatch`: this repo only, Actions read and write, a Vercel Secret, Production) only, and it expires 2027-03-06 18:30 UTC (GitHub's expiry header, read 2026-12-07).
   - `workflow_health.yml` (14:07 UTC, and the trigger's 14:10) checks the last 10 sessions past their deadline, 18:00 UTC the next day (#93):
     - an unrecorded miss fails;
     - recorded gaps and late sessions warn;
@@ -89,8 +90,8 @@ Get the maths and recommendation logic right first. Do not add complexity for it
 - **SEC acceptance times** (#63, 2026-10-25): EDGAR switched `acceptanceDateTime` to true UTC, document by document from about 2026-10-14. The parser assumed the old convention, so the earlier evidence runs and the nightlies up to session 2026-10-23 read some earnings reaction sessions a day early. No issued forward-test idea changes. Details: `docs/research-history.md`.
 - **Open items**:
   - There is no `APPRISE_URLS` secret.
-  - The external trigger is not active yet. `CRON_SECRET` must be added in Vercel (Production, Sensitive) and the app redeployed, because the Vercel CLI here is not logged in. Until then the route answers 503 and GitHub's crons run as before.
-  - `GITHUB_TOKEN` is still in Vercel (a readable Config variable, all environments). Nothing reads it any more (#94). Delete it once a run-status check succeeds with `GH_DISPATCH_TOKEN`. Its type is unknown: identifying it needs the CLI (`docs/operations.md`).
+  - `GITHUB_TOKEN` stays in Vercel for now (owner decision 2026-12-07; D8's deletion is on hold). Nothing reads it (#94). Its type is unknown.
+  - **Known, accepted risk** (owner decision 2026-12-07): the production domain is public, because Standard Protection covers everything except production domains. The app has no login, so anyone with the URL can mark an idea `manually_removed` (`removeRecommendationAction`) or dispatch a Refresh. Access stays as it is.
   - Sleeve I's insider data sets: SEC moved 2026Q2 onward to a new path. `scripts/build_insider_history.py` reads it (#90), and the swing job reconnects to SEC before the insider step (#91); both are data-source fixes with no rule change. Swing run 46698960225 added 2026Q2 (6,821 rows) and 2026Q3 (6,805). 2026Q4 follows once SEC publishes it. Details: `docs/research-history.md`, data handling.
 
 ## Tests

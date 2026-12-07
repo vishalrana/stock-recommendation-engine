@@ -1360,6 +1360,18 @@ The user's operations prompt of 2026-12-07 covered an external trigger (D6), rec
 - `GH_DISPATCH_TOKEN` expires 2027-03-07 according to the token's settings; GitHub's header has not been read yet.
 - **Old `GITHUB_TOKEN`:** not identified and not deleted. Identifying it needs the CLI (`vercel env pull` to a file outside the repo, one call to `/rate_limit`). Nothing reads it any more: `actions.ts` was its only reader, and no other file reads `GITHUB_TOKEN`, `GH_TOKEN` or `GITHUB_PAT` at runtime.
 
+### Trigger live (2026-12-07, later the same day; done by the owner in the Vercel and GitHub dashboards)
+
+- **`CRON_SECRET`:** a random 64-hex value, generated in the browser and saved as a Vercel Secret, Production only. Nobody has the value.
+- **Production redeploy:** `dpl_AEVD9U8zgX2EwSDpf9NnGGLh2FZm` ("Redeploy of sf9UJeDWR", source #97 `aae85f5`), the current production deployment.
+- **Route check:** the health job, run by hand (Vercel, Schedules, Cron Jobs, Run) at 13:55:11 UTC, logged `[cron health] workflow_health.yml: HTTP 204; token expires 2027-03-06 18:30:00 UTC`. It dispatched "Workflow health #13", run 47835831387 (`workflow_dispatch`, `aae85f5`, success, "OK").
+- **Token expiry:** GitHub's header gives 2027-03-06 18:30 UTC (00:00 IST on 03-07). The 2027-03-07 recorded earlier came from the token's settings page and was 5.5 hours late. CLAUDE.md now records GitHub's value, and `tests/test_workflow_health.py` checks that the health check reads 2027-03-06 from it.
+- **Deployment Protection:** Vercel Authentication with Standard Protection protects everything except production domains. So the cron calls to production are not blocked, and the production domain is public.
+- **Owner decisions (2026-12-07):**
+  - `GITHUB_TOKEN` stays in Vercel for now. D8's deletion is on hold, and nothing reads the variable.
+  - The app's access stays as it is, a known and accepted risk: a public production domain, and no login check on `removeRecommendationAction` (which marks an idea `manually_removed`) or on the Refresh action (which dispatches a workflow).
+- **Vercel:** Cron Jobs are now labelled "legacy", to be migrated to Schedules later. Existing cron jobs keep running, so nothing changed.
+
 ### Insider step since #91 (swing runs from 2026-12-01)
 
 | Run | Session | Stale | Insider data | Data sets |

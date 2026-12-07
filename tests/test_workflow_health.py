@@ -208,6 +208,13 @@ class TestDeadlineAndToken(unittest.TestCase):
         self.assertIn("expired", wh.token_expiry_warning(dt.date(2027, 3, 8), md))
         self.assertIn("no expiry date", wh.token_expiry_warning(dt.date(2027, 1, 1), "nothing here"))
 
+    def test_claude_md_records_githubs_expiry_2027_03_06(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        md = open(os.path.join(root, "CLAUDE.md"), encoding="utf-8").read()
+        self.assertEqual(wh.TOKEN_EXPIRY.search(md).group(1), "2027-03-06")   # GitHub's header, 18:30 UTC
+        self.assertIsNone(wh.token_expiry_warning(dt.date(2027, 2, 19), md))
+        self.assertIn("expires on 2027-03-06 (in 14 days)", wh.token_expiry_warning(dt.date(2027, 2, 20), md))
+
     def test_a_check_that_cannot_run_fails_and_apprise_is_reported(self):
         gh = FakeGitHub(workflows=[{"id": 1, "path": f".github/workflows/{k}", "state": "active"} for k in SCHEDULED])
         broken = mock.MagicMock()

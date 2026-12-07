@@ -46,7 +46,8 @@ Known limitations (reported in the output):
     filing. Filers without them (foreign private issuers) have no date and are not issued.
   * No historical news/analyst context: context is excluded from the score with renormalized
     weights, exactly as the live scan scores (context is display-only there since 2026-10-20).
-  * No VIX history in the cache: the VIX>40 emergency override is not applied.
+  * No VIX history in the cache: the VIX>40 emergency override is not applied. The --replay-session mode
+    applies it to the replayed session, as the live scan does (parity; backtests unchanged).
   * Thresholds were tuned by hand before this harness existed, so even the later "test"
     period is not a clean out-of-sample period for those choices.
 
@@ -581,6 +582,31 @@ def truncate_unadjusted_splits(raw: Dict[str, pd.DataFrame]) -> Tuple[Dict[str, 
         logger.warning("Unadjusted splits: %d tickers truncated at the split (%s)", len(cut),
                        ", ".join(f"{t} {d}" for t, d in sorted(cut.items())[:20]))
     return out, cut
+
+
+def vix_regime(regime: str, vix_close: Optional[float]) -> str:
+    """The live scan's VIX override (jobs/generate_signals.apply_vix_override): a VIX close above 40 forces bear."""
+    from jobs.generate_signals import VIX_EMERGENCY_THRESHOLD
+    return "bear" if vix_close is not None and vix_close > VIX_EMERGENCY_THRESHOLD else regime
+
+
+def replay_vix_close(session: str) -> Optional[float]:
+    """^VIX's close on a replayed session: the live scan reads the latest close when it scans the session. None
+    when Yahoo has none; the override is then skipped, as the live scan does when its VIX fetch fails."""
+    import yfinance as yf
+    d = pd.Timestamp(session)
+    try:
+        df = yf.download("^VIX", start=(d - pd.Timedelta(days=7)).date().isoformat(),
+                         end=(d + pd.Timedelta(days=1)).date().isoformat(), auto_adjust=False, progress=False)
+        close = df["Close"]
+        if isinstance(close, pd.DataFrame):            # yfinance's (field, ticker) columns
+            close = close.iloc[:, 0]
+        close.index = pd.DatetimeIndex(close.index).tz_localize(None).normalize()
+        v = close.get(d)
+        return float(v) if v is not None and np.isfinite(v) else None
+    except Exception as e:
+        logger.warning("Replay: no ^VIX close for %s (%s); no VIX override, as the live scan without VIX.", session, e)
+        return None
 
 
 def load_history(tickers: List[str], refresh: bool = False, start: Optional[str] = None,
@@ -1332,7 +1358,12 @@ def run(refresh_data: bool = False, workers: int = 4, limit: Optional[int] = Non
             raise RuntimeError(f"No bars for the replay session {replay_session} (latest {eval_dates[-1].date()}); use --refresh-data")
         eval_dates = [replay_day]
         variants = []
-        phase1_extra += f"|replay:{replay_session}"
+        # Replay only (parity): the live scan applies the VIX override to the session it scans. Backtests stay
+        # without it (limitations above), so their outputs are unchanged.
+        replay_vix = replay_vix_close(replay_session)
+        date_regimes[replay_day] = vix_regime(date_regimes[replay_day], replay_vix)
+        logger.info("Replay of %s: ^VIX close %s, regime %s", replay_session, replay_vix, date_regimes[replay_day])
+        phase1_extra += f"|replay:{replay_session}|regime:{date_regimes[replay_day]}"
     phase1_key = _phase1_cache_key(frames, limit, events_by_ticker, phase1_extra)
     phase1_path = os.path.join(BACKTEST_DATA_DIR, f"_phase1_{phase1_key}.pkl")
     if os.path.exists(phase1_path) and not refresh_data:
@@ -1606,7 +1637,8 @@ def run(refresh_data: bool = False, workers: int = 4, limit: Optional[int] = Non
         out = os.path.join(OUTPUTS_DIR, f"parity_replay_{replay_session}_harness.csv")
         pd.DataFrame(decisions, columns=["ticker", "strategy", "composite_score", "stage", "reason"]).to_csv(out, index=False)
         logger.info("Replay of %s: %d candidate decisions written to %s", replay_session, len(decisions), out)
-        return {"replay_session": replay_session, "decisions": len(decisions), "path": out}
+        return {"replay_session": replay_session, "decisions": len(decisions), "path": out,
+                "vix_close": replay_vix, "regime": date_regimes[replay_day]}
 
     if "momentum_rank_book" in books:
         def _mrb_reject(t, d, sig, loc):

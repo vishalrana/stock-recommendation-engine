@@ -1298,3 +1298,76 @@ Tests: `tests/test_portfolio_study.py`, 35 tests (36 after #88), registered in `
   - Week of 2026-11-23: nightly 10 runs, median 9.2 h (max 10.7); swing 5 runs, median 8.4 h (max 9.6).
   - Week of 2026-11-30: no median yet. By 14:47 UTC on Tuesday 2026-12-01, GitHub had not created a scheduled nightly or swing run for Tuesday's slots, 13.8 h after the 01:00 slot; Monday has none. That is already longer than any delay recorded before.
   - Today's 14:07 health-check slot had not started either. An external trigger stays documented but not set up (D6).
+
+## Operations: external trigger, coverage audit and recorded gaps (2026-12-07)
+
+The user's operations prompt of 2026-12-07 covered an external trigger (D6), recording missed sessions as gaps with no backfill and no retroactive signal (D7), and moving the app off its old GitHub token (D8). It was tooling, records and display only: no strategy rule, threshold, scoring input, evidence file or pre-registered file changed. No forward-test return was computed; Ideas are given as counts only.
+
+### Coverage audit (scan dates 2026-10-19 to 2026-12-04; read only)
+
+- Sources: `scan_log` (status, run id), the Actions API (every nightly and swing run, `created_at`), each swing run's log (which sleeves decided which session) and the `signals-ledger` branch.
+- 34 sessions. Ideas: 32 `success` rows and 2 `stale_data` rows; every session has a `scan_log` row. Ideas issued (counts only): 62 in total, all on sessions up to 2026-11-30 (10-22 2, 10-23 3, 10-26 2, 10-27 1, 10-28 2, 10-29 9, 10-30 8, 11-02 3, 11-03 4, 11-04 7, 11-09 8, 11-10 5, 11-11 3, 11-12 4, 11-30 1; 0 on the others).
+- Sessions with a missing decision:
+
+  | Session | Ideas (`scan_log`) | Swing BUY decision | Recorded |
+  |---|---|---|---|
+  | 2026-10-19 | success | sleeve I skipped on run 39378050772 (SEC read timeout) | GAP (I) |
+  | 2026-10-21 | `stale_data`: nightly 39730873219 scanned a stale cache | all sleeves (39732005177) | existing row |
+  | 2026-10-23 | success | I skipped on 40068113460 (SEC read timeout) | GAP (I) |
+  | 2026-10-27 | success | I skipped on 40646469286 (SEC read timeout) | GAP (I) |
+  | 2026-10-30 | success | none: run 41178793179 failed at the job level; the next run processed 11-02 | GAP (all five) |
+  | 2026-11-09 | success | I skipped on 42782536810 (daily Form 4s incomplete, 40 complete days) | GAP (I) |
+  | 2026-11-12 | success | I skipped on 43389628619 (SEC read timeout) | GAP (I) |
+  | 2026-11-13 | success | I skipped on 43571918970 (daily Form 4s incomplete, 39 complete days) | GAP (I) |
+  | 2026-11-16, 11-18, 11-19, 11-23, 11-24 | success | I skipped on 44053653001, 44490821654, 44703519383, 45379363438, 45589404269 (SEC read timeout) | GAP (I) |
+  | 2026-12-01 | `stale_data`: run 46759251697 was created at 22:23 UTC, 1.4 h after the close, before the day's bars existed; no later run came before 12-02's close | none: no swing run processed it (next run 46987928678 processed 12-02) | existing row; GAP (all five) |
+  | 2026-12-03 | success (47271019589, the second slot's run; 47247460005 was stale) | none: the only run, 47248077397 (01:59 UTC 12-04), had stale data (SPY's latest bar 12-02); the next, 47502397221, processed 12-04 | GAP (all five) |
+
+- Sleeve I decided two sessions late on a later run under the old catch-up: 2026-11-25 (Thanksgiving re-run 45975807493) and 2026-11-30 (46698960225). Both are recorded as SCAN lines with `catch_up: true`.
+- The nightly's second (04:00 UTC) slot saved Ideas session 2026-12-03; the swing has one slot, so it lost that session.
+
+### Start delays since 2026-12-01
+
+- Scheduled nightly runs (slots 01:00 and 04:00 UTC, Tue–Sat): 46700596090 created 2026-12-01 17:13, 46759251697 12-01 22:23, 46986552488 12-02 22:35, 47028671357 12-03 03:34, 47247460005 12-04 01:54, 47271019589 12-04 05:03, 47501532356 12-05 08:55, 47523284792 12-05 13:07. Swing (01:20 UTC, Tue–Sat): 46702721972 12-01 17:24, 46987928678 12-02 22:44, 47248077397 12-04 01:59, 47502397221 12-05 09:05.
+- Tuesday's and Wednesday's first runs were 16.2 h and 21.6 h late (swing 16.1 h and 21.4 h). From Thursday, some slots produced no run, so the slot of each later run cannot be told; the Thursday swing slot has no run at all.
+
+### Records (D7)
+
+- **Ideas:** backup `backups/scan_log_20261207T065502Z/` (39 rows; local, never committed), read back before any write. Both missed sessions already had a non-`success` row, so no row was written. Migration `supabase/migration_2026_12_07_scan_log_updated_at.sql` (applied 2026-12-07) adds `scan_log.updated_at`, which the nightly now sets on every write, so the health check can tell a late scan.
+- **Swing:** ledger commit `69b7f8a` on `signals-ledger` appends 170 lines to 34 session files (26 GAP, 144 SCAN), 0 lines changed or deleted. A GAP line is `{"action": "GAP", "sleeve", "session_date", "reason", "run_id"}`. A SCAN line records a sleeve's BUY decision for a session (`run_id`, `decided_at`, `catch_up`). No `swing_signals` or `swing_ledger` row was written.
+- Both are "no decision": the review workflow and the app read `swing_signals`, which these lines never touch, and the consistency check counts only BUY, SELL and CORRECTION lines. `scripts/check_swing_ledger.py` after the append: 1,570 signals, 466 void; jsonl consistent (3,103 entries), `swing_ledger` consistent (2,933).
+
+### Fixes
+
+| PR | What | CI |
+|---|---|---|
+| #93 | Swing: exits reconcile every session, BUYs for the latest session only, a GAP line per sleeve for each earlier session it never decided, a SCAN line per decision, a job-summary line. Nightly writes `scan_log.updated_at`. Health check over the last 10 sessions past their deadline (18:00 UTC the next day): an unrecorded miss fails, recorded gaps and late sessions warn, the token warns 14 days before its expiry; the processed-marker rule is gone | PR 47810269786; main 47811237524 |
+| #94 | External trigger: `/cron/dispatch/<job>` (`frontend/src/lib/cron-dispatch.ts`), crons in `frontend/vercel.json`, nightly input `skip_if_done`. `actions.ts` reads `GH_DISPATCH_TOKEN` only; a run-status check that is refused (401/403 or another error) now shows "unknown" with the HTTP status instead of "queued". README, `docs/operations.md` | PR 47811188945 failed: the route sat under `frontend/src/app/api`, which `scripts/test_decommissioning_and_recommendation_isolation.py` forbids, so it moved to `frontend/src/app/cron/dispatch/[job]`; 47812023330 green; main 47812464254 |
+| #95 | `harness_reference.yml`: base and head of the harness on run 40205392302's 2022–2026 window, compared | PR 47813327982; main 47813756433 |
+| #96 | Replay parity: the live VIX override in `--replay-session` mode only (below) | PR 47813550342, 47813817614 |
+
+- Vercel production deployments: 8346647975 (`0d14211`, #94) and 8346815599 (`875e890`, #95), both `success`.
+
+### Replay parity: the VIX override (#96)
+
+- **Finding:** the live nightly turns a session's regime to bear when the VIX closes above 40 (`apply_vix_override`, `VIX_EMERGENCY_THRESHOLD = 40.0`, strictly above). `scripts/validate_backtest_pipeline.py --replay-session` did not, so a replay of such a session could differ from the live scan.
+- **Fix:** in `--replay-session` mode only, the replay reads that session's VIX close (`replay_vix_close`, None when missing) and applies the same rule (`vix_regime`). The replay output records `vix_close` and `regime`. Backtests and research runs are untouched. `tests/test_replay_vix.py` (2 tests) is registered in `scripts/run_all_regressions.py`.
+- **Proof (reference run 47813810206, success):** the harness at base `0d14211` and at head `c5647b9` on run 40205392302's 2022–2026 window gave identical trades and statistics (`base_equals_head`, `trades_equal` and `stats_equal` all true). Against run 40205392302 itself (1,640 issued, 1,631 closed, −0.793%/idea beta-adjusted, CI −1.393 to −0.224), both base and head give 1,635 issued, 1,626 closed, −0.804%/idea (CI −1.419 to −0.232). 1,603 of the run's closed ideas (98.28%) match by ticker, signal date and strategy (mean −0.7928 vs −0.7962), 992 of them with identical returns. Because base shows the same differences, they come from today's data, not from the change. The run logged its two trials (main `cf9bf77`, `ab6c070`). The STOP rule did not apply.
+
+### Trigger and token status (2026-12-07)
+
+- **Not active yet.** The Vercel CLI here is not logged in, so `CRON_SECRET` could not be set and the route answers 503 (it checks the secret first). The check after deploy (the route with the secret for `job=health`, and GitHub's `GitHub-Authentication-Token-Expiration` header) is still to do: Vercel Authentication answers 302 on the deployment URLs. `docs/operations.md` has the steps.
+- `GH_DISPATCH_TOKEN` expires 2027-03-07 according to the token's settings; GitHub's header has not been read yet.
+- **Old `GITHUB_TOKEN`:** not identified and not deleted. Identifying it needs the CLI (`vercel env pull` to a file outside the repo, one call to `/rate_limit`). Nothing reads it any more: `actions.ts` was its only reader, and no other file reads `GITHUB_TOKEN`, `GH_TOKEN` or `GITHUB_PAT` at runtime.
+
+### Insider step since #91 (swing runs from 2026-12-01)
+
+| Run | Session | Stale | Insider data | Data sets |
+|---|---|---|---|---|
+| 46698960225 | 2026-11-30 | no | complete | 20 quarters, 176,543 purchase rows, 9,616 symbols; missing only 2026Q4 (404) |
+| 46702721972 | 2026-11-30 (already scanned) | no | complete | same |
+| 46987928678 | 2026-12-02 | no | complete | same |
+| 47248077397 | latest bar 2026-12-02 | yes | complete | same |
+| 47502397221 | 2026-12-04 | no | complete | same |
+
+No run since #91 hung in the insider step.

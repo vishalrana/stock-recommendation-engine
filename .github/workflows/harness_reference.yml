@@ -1,0 +1,119 @@
+name: Harness reference check (2022-2026)
+
+# Proves a harness change leaves the 2022-2026 backtest outputs unchanged: scripts/validate_backtest_pipeline.py
+# runs at base_sha (before the change) and at the dispatched ref (with it) on run 40205392302's window (last bar
+# 2026-10-09, before the forward test), with the same downloaded data, and scripts/quality_study.py reference
+# requires identical trades and statistics (and compares head with run 40205392302's issued ideas).
+# The jobs are the quality study's reference jobs (quality_study.yml), without its study blocks.
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_sha:
+        description: 'The commit before the harness change'
+        required: true
+
+concurrency:
+  group: harness-reference
+  cancel-in-progress: false
+
+permissions:
+  contents: write   # the reference runs' trial records are pushed to main
+
+env:
+  PYTHONPATH: .
+  SKIP_NLP: 'true'
+  SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+
+jobs:
+  reference-data:
+    name: Reference window (run 40205392302)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.17'
+          cache: 'pip'
+      - run: |
+          python -m pip install pip==26.2.1
+          pip install -r requirements.lock
+      - name: Installed versions (job summary)
+        if: always()
+        shell: bash
+        run: |
+          { echo "### Environment"; echo; echo '```'; python --version; pip freeze; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Prices for 2021-10..2026-10-09 and SEC filings from 2021
+        run: python scripts/quality_study.py reference-data
+      - name: Save the reference data
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            data/backtest_history/*.parquet
+            data/backtest_history/sec/submissions
+          key: harness-reference-data-${{ github.run_id }}
+
+  reference:
+    name: Harness at ${{ matrix.side }}
+    needs: reference-data
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [base, head]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.side == 'base' && inputs.base_sha || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.17'
+          cache: 'pip'
+      - run: |
+          python -m pip install pip==26.2.1
+          pip install -r requirements.lock
+      - name: Restore the reference data
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            data/backtest_history/*.parquet
+            data/backtest_history/sec/submissions
+          key: harness-reference-data-${{ github.run_id }}
+          fail-on-cache-miss: true
+      # Production settings, no placebo: the files above are read as they are (no download)
+      - name: Harness at the ${{ matrix.side }} commit
+        run: python scripts/validate_backtest_pipeline.py --universe production --workers 4 --placebo 0 --trial-phase harness-reference
+      - name: Persist trials (config/research_trials.jsonl on main)
+        if: always()
+        run: python scripts/persist_trials.py outputs/research_trials.jsonl --run-id "${{ github.run_id }}" --push
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: reference-${{ matrix.side }}
+          path: |
+            outputs/production_backtest_summary_production_universe.json
+            outputs/production_backtest_trades_production_universe.csv
+          retention-days: 90
+
+  compare:
+    name: Base and head must match
+    needs: reference
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.17'
+          cache: 'pip'
+      - run: |
+          python -m pip install pip==26.2.1
+          pip install -r requirements.lock
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: reference-*
+          path: outputs/reference
+      - name: Base and head must match; head against run 40205392302
+        run: python scripts/quality_study.py reference outputs/reference/reference-base outputs/reference/reference-head --markdown "$GITHUB_STEP_SUMMARY"

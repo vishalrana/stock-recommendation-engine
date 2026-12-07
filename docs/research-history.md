@@ -1344,8 +1344,15 @@ The user's operations prompt of 2026-12-07 covered an external trigger (D6), rec
 | #93 | Swing: exits reconcile every session, BUYs for the latest session only, a GAP line per sleeve for each earlier session it never decided, a SCAN line per decision, a job-summary line. Nightly writes `scan_log.updated_at`. Health check over the last 10 sessions past their deadline (18:00 UTC the next day): an unrecorded miss fails, recorded gaps and late sessions warn, the token warns 14 days before its expiry; the processed-marker rule is gone | PR 47810269786; main 47811237524 |
 | #94 | External trigger: `/cron/dispatch/<job>` (`frontend/src/lib/cron-dispatch.ts`), crons in `frontend/vercel.json`, nightly input `skip_if_done`. `actions.ts` reads `GH_DISPATCH_TOKEN` only; a run-status check that is refused (401/403 or another error) now shows "unknown" with the HTTP status instead of "queued". README, `docs/operations.md` | PR 47811188945 failed: the route sat under `frontend/src/app/api`, which `scripts/test_decommissioning_and_recommendation_isolation.py` forbids, so it moved to `frontend/src/app/cron/dispatch/[job]`; 47812023330 green; main 47812464254 |
 | #95 | `harness_reference.yml`: base and head of the harness on run 40205392302's 2022–2026 window, compared | PR 47813327982; main 47813756433 |
+| #96 | Replay parity: the live VIX override in `--replay-session` mode only (below) | PR 47813550342, 47813817614 |
 
 - Vercel production deployments: 8346647975 (`0d14211`, #94) and 8346815599 (`875e890`, #95), both `success`.
+
+### Replay parity: the VIX override (#96)
+
+- **Finding:** the live nightly turns a session's regime to bear when the VIX closes above 40 (`apply_vix_override`, `VIX_EMERGENCY_THRESHOLD = 40.0`, strictly above). `scripts/validate_backtest_pipeline.py --replay-session` did not, so a replay of such a session could differ from the live scan.
+- **Fix:** in `--replay-session` mode only, the replay reads that session's VIX close (`replay_vix_close`, None when missing) and applies the same rule (`vix_regime`). The replay output records `vix_close` and `regime`. Backtests and research runs are untouched. `tests/test_replay_vix.py` (2 tests) is registered in `scripts/run_all_regressions.py`.
+- **Proof (reference run 47813810206, success):** the harness at base `0d14211` and at head `c5647b9` on run 40205392302's 2022–2026 window gave identical trades and statistics (`base_equals_head`, `trades_equal` and `stats_equal` all true). The head reproduces run 40205392302's book: 1,640 ideas issued, 1,631 closed, −0.793%/idea beta-adjusted (CI −1.393 to −0.224). 1,603 of its ideas (98.28%) match the run's by ticker and date, 992 with identical returns. The run logged its two trials (main `cf9bf77`, `ab6c070`). The STOP rule did not apply.
 
 ### Trigger and token status (2026-12-07)
 

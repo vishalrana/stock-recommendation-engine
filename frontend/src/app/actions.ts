@@ -286,7 +286,7 @@ const MAX_REFRESH_TICKERS = 200;
  * Server action to trigger GitHub Actions workflow for targeted current-idea refresh.
  * - Runs securely in Vercel Server Environment
  * - Zero Python execution in Vercel runtime (delegated to GitHub Actions)
- * - GitHub token is strictly server-side (process.env.GITHUB_TOKEN)
+ * - GitHub token is strictly server-side (process.env.GH_DISPATCH_TOKEN: fine-grained, Actions read and write on this repo only)
  * - Tickers are strictly validated and sanitized against shell injection
  * - Dispatches .github/workflows/refresh_current_ideas.yml with tickers input
  */
@@ -327,16 +327,13 @@ export async function triggerRefreshCurrentIdeasAction(
       };
     }
 
-    const token =
-      process.env.GITHUB_TOKEN ||
-      process.env.GH_TOKEN ||
-      process.env.GITHUB_PAT;
+    const token = process.env.GH_DISPATCH_TOKEN;
 
     if (!token) {
       return {
         success: false,
         error:
-          'GITHUB_TOKEN is not configured in the server environment. Please set GITHUB_TOKEN in your Vercel Project Settings.',
+          'GH_DISPATCH_TOKEN is not configured on the server. Set it in the Vercel project settings (Production).',
       };
     }
 
@@ -371,7 +368,9 @@ export async function triggerRefreshCurrentIdeasAction(
       if (activeRes.status !== 200) {
         return {
           success: false,
-          error: 'Unable to verify whether a refresh is already running. Please try again.',
+          error: `Unable to verify whether a refresh is already running: GitHub answered HTTP ${activeRes.status}${
+            activeRes.status === 401 || activeRes.status === 403 ? ' (check GH_DISPATCH_TOKEN)' : ''
+          }.`,
         };
       }
       activeRunsData = await activeRes.json();
@@ -480,13 +479,10 @@ export async function checkRefreshCurrentIdeasStatusAction(
   dispatchedAt?: number
 ): Promise<WorkflowRunStatusResult> {
   try {
-    const token =
-      process.env.GITHUB_TOKEN ||
-      process.env.GH_TOKEN ||
-      process.env.GITHUB_PAT;
+    const token = process.env.GH_DISPATCH_TOKEN;
 
     if (!token) {
-      return { status: 'unknown', conclusion: null, error: 'GITHUB_TOKEN not configured' };
+      return { status: 'unknown', conclusion: null, error: 'GH_DISPATCH_TOKEN is not configured on the server' };
     }
 
     const repo =
@@ -508,6 +504,9 @@ export async function checkRefreshCurrentIdeasStatusAction(
         },
         cache: 'no-store',
       });
+      if (res.status === 401 || res.status === 403) {
+        return { status: 'unknown', conclusion: null, error: `GitHub refused the run lookup (HTTP ${res.status}): check GH_DISPATCH_TOKEN` };
+      }
       if (res.status === 200) {
         const candidate = await res.json();
         // Strict correlation check: candidate run MUST be created at or after dispatchedAt
@@ -528,16 +527,18 @@ export async function checkRefreshCurrentIdeasStatusAction(
         },
         cache: 'no-store',
       });
-      if (res.status === 200) {
-        const data = await res.json();
-        const runs = (data?.workflow_runs || []) as WorkflowRun[];
-        targetRun = runs.find((r) => {
-          const runCreatedAt = new Date(r.created_at).getTime();
-          const matchTime = !dispatchedAt || runCreatedAt >= dispatchedAt;
-          const matchBranch = !r.head_branch || r.head_branch === branch;
-          return matchTime && matchBranch;
-        }) ?? null;
+      if (res.status !== 200) {
+        return { status: 'unknown', conclusion: null, error: `GitHub run lookup failed (HTTP ${res.status})${
+          res.status === 401 || res.status === 403 ? ': check GH_DISPATCH_TOKEN' : ''}` };
       }
+      const data = await res.json();
+      const runs = (data?.workflow_runs || []) as WorkflowRun[];
+      targetRun = runs.find((r) => {
+        const runCreatedAt = new Date(r.created_at).getTime();
+        const matchTime = !dispatchedAt || runCreatedAt >= dispatchedAt;
+        const matchBranch = !r.head_branch || r.head_branch === branch;
+        return matchTime && matchBranch;
+      }) ?? null;
     }
 
     // If no run created after dispatchedAt is found yet, GitHub Actions is still queueing

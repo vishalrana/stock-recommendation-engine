@@ -112,7 +112,8 @@ Configure these in the Vercel Project Settings:
 | `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Supabase public anonymous key (read-only queries) |
 | `SUPABASE_SERVICE_ROLE_KEY` | Supabase service key (for secure server actions like manual removal) |
 | `TIINGO_API_KEY` | Tiingo API token for high-accuracy live quotes |
-| `GITHUB_TOKEN` | Personal Access Token with `repo` / `actions:write` scope for workflow dispatch |
+| `GH_DISPATCH_TOKEN` | Fine-grained GitHub token `engine-dispatch` (this repository only; Actions read and write, Metadata read). Used server-side by the Refresh Current Ideas dispatch and its run-status check (`frontend/src/app/actions.ts`) and by the cron route (`/cron/dispatch/<job>`). Set in Vercel as a Secret, Production only. Expiry and rotation: `docs/operations.md`, "External trigger". |
+| `CRON_SECRET` | Random string Vercel sends as `Authorization: Bearer <CRON_SECRET>` on its cron calls (`frontend/vercel.json`); the cron route rejects any other caller. Set in Vercel as a Secret, Production only; a deployment reads it at build time. |
 | `GITHUB_OWNER` | Repository owner (`vishalrana`) |
 | `GITHUB_REPO` | Repository name (`stock-recommendation-engine`) |
 

@@ -45,30 +45,32 @@ Moved verbatim from CLAUDE.md on 2026-10-14; CLAUDE.md holds the binding rules a
 - Weekly full refresh: added 2026-10-20 (Saturday `--cache-mode force`) and reverted 2026-10-21 before its first run: it wiped the cache inside the job that scans Friday's session, nothing checked completeness, and a partial download would have been restored all week. Every nightly is incremental. Re-adjusted history is handled outside the scan (see the status log, "Data handling after the forward-test start"). `CACHE_MODE` in the environment is never read; the mode is passed on the command line, and `--force-refresh` wins over the default.
 - `price_refresh_timing.yml` ("Price cache tools", no Supabase): `time` restores the nightly cache and times `refresh_with_actions` (not saved; `--actions-since` for a heavier night; `--screen` for the live Cross-Sectional ranks on a session); `rebuild` downloads the full adjusted history into a fresh directory and saves it as the newest nightly cache only if coverage, history length and the last bar pass. Every writer of the nightly cache (the nightly, this workflow and `refresh_earnings.yml`, since #75) is in the `nightly-scan` concurrency group, so none overlaps another and the newest saved cache is the one restored. Rebuilt once on 2026-10-21 (run 39634873548). Since 2026-10-22: the cron fires every Sunday at 12:00 UTC and the job skips at "Monthly only" except on the first Sunday of the month, when it rebuilds (mode `rebuild`, first scheduled rebuild 41333457607 on 2026-11-01), with a drift report in the job summary; input `cache_key` restores an exact saved cache for diagnostics; `--screen` writes the live ranking (artifact `price-cache-tools`). `parity_replay.yml` exits 1 when the issued sets differ or a 65+ candidate's stage differs, and writes the difference table to the job summary.
 
-## Workflow health check (2026-11-28)
+## Workflow health check (2026-11-28; ten sessions since 2026-12-07)
 
-`workflow_health.yml` runs `scripts/workflow_health.py` daily at 14:07 UTC, before the US open, and on dispatch. It needs `actions: write` only to re-enable a workflow. A failure makes GitHub email the owner. With `APPRISE_URLS` set, the same text also goes out through Apprise; that secret isn't set yet.
+`workflow_health.yml` runs `scripts/workflow_health.py` daily: from GitHub's cron (14:07 UTC) and from the external trigger's health job (14:10 UTC, see "External trigger"), and on dispatch. It needs `actions: write` only to re-enable a workflow. A failure makes GitHub email the owner. With `APPRISE_URLS` set, the same text also goes out through Apprise; that secret isn't set yet.
 
-| Check | Fails when |
+Each run checks the last 10 sessions whose deadline has passed. A session's nightly and swing are due by 18:00 UTC on the day after it.
+
+| Check | Fails when (or warns, where marked) |
 |---|---|
 | Workflow states | A workflow with a cron isn't `active`. One disabled for inactivity (`disabled_inactivity`) is re-enabled through the API and still reported. One disabled by hand is reported and left as it is. |
-| Nightly | The checked session has no `success` row in `scan_log`, and no non-success row with a run id. The checked session is the latest whose nightly and swing were due: by 18:00 UTC on the day after the session (the check starts hours late, often before that day's runs). |
-| Swing | `swing_sleeve_status` has no non-stale processed marker for the checked session or a later one (`details.last_session`; `processed_session` per sleeve). |
+| Ideas, per session | No `scan_log` row at all: an unrecorded miss. A non-success row (`stale_data`, `missed`, ...) is a recorded gap: warning. |
+| Swing, per session and sleeve | Neither a BUY decision (a `SCAN` line, or a `BUY` line, in `ledger/<session>.jsonl` on `signals-ledger`) nor a `GAP` line: an unrecorded miss. A `GAP` line is a recorded gap: warning. A later session's processing never counts for an earlier one. |
+| Deadline (warning) | A session's nightly success (`scan_log.updated_at`, else `created_at`) or a sleeve's decision (`SCAN` `decided_at`) came after its deadline, whatever triggered the run. |
+| Token (warning) | From 14 days before the `GH_DISPATCH_TOKEN` expiry recorded in CLAUDE.md. |
 | Weekly runs | One of these has no non-cancelled run since its slot, checked the next day: Saturday's parity replay and forward-test review, Sunday's earnings refresh and cache tools. On a month's first Sunday, the cache rebuild must also have run and passed. |
-| Late starts (warning only) | A nightly or swing run of the last day was created more than 6 h after its cron. Since November this warns most days (see below). |
 
 When it fails:
 - **A workflow isn't active.** For `disabled_inactivity`, nothing to do: it was re-enabled, and the next slot fires. For `disabled_manually`, look for the reason in the repo and the Actions UI. Re-enable it (`gh workflow enable <file>`) only if nothing records a reason.
-- **No successful nightly for the session.**
-  - Look at the session's run with `gh run list --workflow nightly_scan.yml` and its `scan_log` row. `stale_data`, `degraded_sec` and `degraded_universe` say why in `error_message`.
-  - The 04:00 UTC retry rescans any non-success. If both runs missed, dispatch `gh workflow run nightly_scan.yml` before the next session's open.
-  - A session that can't be scanned stays a gap. It is never backfilled into LIVE.
-- **No swing marker.**
-  - Read the latest `swing_signals.yml` run's job summary, which lists unreconciled rows with their reasons.
-  - A dispatch (`gh workflow run swing_signals.yml`) is safe to repeat: the processed-session guard issues no BUY twice, and the ledgers are idempotent.
-  - Its "Ledger consistency" step must pass.
+- **An Ideas session has no `scan_log` row.**
+  - If it is still the latest completed session (before the next session's close, 21:15 UTC), dispatch `gh workflow run nightly_scan.yml`.
+  - Otherwise it is a gap (D7: no backfill). Back up `scan_log`, then add a row: `scan_date` the session, `status` `missed`, the run's counts at 0, and `error_message` "No scan: the scheduled run started after the next session's close. Forward-test gap; no backfill." The app, the parity replay and the forward-test review treat every non-success status alike: shown as a note, never replayed, left out of the review.
+- **A swing sleeve has no decision for a session.**
+  - If the session is still the latest, dispatch `gh workflow run swing_signals.yml`. A second run for a processed session issues nothing.
+  - Otherwise the next successful run writes the `GAP` lines itself: every session between a sleeve's last decision and the latest. If a session stays unrecorded, append one line per sleeve to its file on `signals-ledger` by hand, without touching existing lines: `{"action": "GAP", "sleeve": ..., "session_date": ..., "reason": ..., "run_id": ...}`.
+  - The run's "Ledger consistency" step must pass. `GAP` and `SCAN` lines are never signals; the check counts BUY, SELL and CORRECTION lines only.
 - **A weekly run is missing.** Dispatch it (`gh workflow run <file>`). For a failed first-Sunday rebuild, dispatch `price_refresh_timing.yml` with mode `rebuild`, outside the nightly's hours.
-- **The check itself couldn't run** (an API error or Supabase unreachable). It fails closed. Rerun it with `gh run rerun <id>`.
+- **The check itself couldn't run** (an API error, Supabase unreachable, the ledger branch unreadable). It fails closed. Rerun it with `gh run rerun <id>`.
 
 ## Forward-test reviews (2026-11-28)
 
@@ -95,33 +97,38 @@ When it fails:
   - `python scripts/correct_swing_records.py <plan> --apply --ledger-dir <signals-ledger worktree>/ledger` first backs up `swing_signals`, `swing_ledger` and `swing_events` to `backups/swing_<UTC>/` (local) and checks the read-back. It then updates Supabase and appends CORRECTION lines to the jsonl. Commit and push those lines to `signals-ledger`.
   - The first correction: plan 46156151999, backup `backups/swing_20261128T150843Z/`, ledger commit `c28bf1f`. See `docs/research-history.md`.
 
-## Late starts and an external trigger (D6: documented, not set up)
+## External trigger (D6, 2026-12-07)
 
-GitHub creates scheduled runs late, and the delay is growing. This is run `created_at` minus the cron slot, for every scheduled run since 2026-10-14 (weekly table in `docs/research-history.md`):
+GitHub starts scheduled runs late, and the delay kept growing: a median of 9.2 h in the week of 2026-11-23, then 16 to 21+ h, with some runs never started. That cost the BUY decisions of whole sessions (`docs/research-history.md`, "Operations: external trigger, coverage audit and gaps"). So Vercel's cron now starts the runs, and GitHub's own schedules stay as a fallback.
 
-| Workflow | Runs | Median | p90 | Max | Week of 2026-11-23, median |
-|---|---|---|---|---|---|
-| `nightly_scan.yml` (01:00 and 04:00 UTC) | 63 | 6.9 h | 8.8 h | 10.7 h | 9.2 h |
-| `swing_signals.yml` (01:20 UTC) | 34 | 6.4 h | 8.1 h | 9.6 h | 8.4 h |
+**Route.** `GET /cron/dispatch/<job>` on the Vercel app (`frontend/src/app/cron/dispatch/[job]/route.ts`; logic and tests in `frontend/src/lib/cron-dispatch.ts`, `frontend/tests/cron-dispatch.test.tsx`). It is not under `app/api`: `scripts/test_decommissioning_and_recommendation_isolation.py` keeps that folder, where the old unauthenticated routes lived, empty.
+- It accepts only Vercel's cron calls, which send `Authorization: Bearer <CRON_SECRET>`. Anything else gets 401. Without `CRON_SECRET` or `GH_DISPATCH_TOKEN` it dispatches nothing and answers 503.
+- It calls GitHub's `workflow_dispatch` with `GH_DISPATCH_TOKEN`, then logs each dispatch's HTTP status and the token's expiry header (`GitHub-Authentication-Token-Expiration`). It never logs the token.
 
-The median is over 2 h, so this is the setup for an external trigger if the delay starts to matter. It matters once a nightly would start after 13:30 UTC, an hour before the US open (14:30 UTC; 13:30 UTC in summer):
+**Schedules** (`frontend/vercel.json`, UTC). On the Hobby plan a cron fires within its hour.
 
-1. **Token.** Create a fine-grained personal access token at GitHub, Settings, Developer settings, Fine-grained tokens:
-   - repository access: only `stock-recommendation-engine`;
-   - permissions: Actions read and write, and Metadata read (added automatically); nothing else;
-   - an expiry date of 90 days or less, with a reminder to rotate it.
-2. **Caller.** Store the token in the external scheduler's secret store, never in this repo, and call `workflow_dispatch` at the cron times:
+| Job | Schedule | Dispatches |
+|---|---|---|
+| `daily` | `5 1 * * 2-6` | `nightly_scan.yml` with `skip_if_done=true` (scans the latest session unless `scan_log` already holds it as `success`), then `swing_signals.yml` with `dry_run=false` |
+| `health` | `10 14 * * *` | `workflow_health.yml` |
+| `saturday` | `20 12 * * 6` | `parity_replay.yml` (the week's latest successful session) and `forward_test_review.yml` (a review only when one is due) |
 
-   ```
-   POST https://api.github.com/repos/vishalrana/stock-recommendation-engine/actions/workflows/nightly_scan.yml/dispatches
-   Authorization: Bearer <token>
-   Accept: application/vnd.github+json
-   {"ref": "main"}
-   ```
+**Fallback.** Every GitHub cron stays.
+- A late scheduled nightly exits at once for a session already successful (`SKIP_IF_SESSION_DONE`, for scheduled runs and `skip_if_done`). A manual dispatch without the input always scans.
+- The swing job's processed-session guard makes a second run for a session issue nothing.
+- A late run that starts after the next session's close processes that next session. The swing job then records `GAP` lines for any session no run decided.
+- The workflows' concurrency groups keep runs from overlapping.
 
-   For the swing job, use `swing_signals.yml`, with `{"ref": "main", "inputs": {"dry_run": "false"}}`. Any scheduler that sends an HTTPS POST at a fixed UTC time will do, for example a cron-job service or a cloud function on a timer.
-3. **Keep the GitHub crons as a fallback.**
-   - A dispatched nightly always scans. The late scheduled runs (01:00 and 04:00) then exit before any download for a session that already succeeded, because `SKIP_IF_SESSION_DONE` applies to scheduled runs.
-   - The swing job's processed-session guard makes a second run for the same session issue nothing.
-   - Both workflows' concurrency groups keep a dispatched run and a late scheduled run from overlapping.
-4. **Check.** For a week, the health check's late-start warnings should stop. Revoke the token if the trigger is removed.
+**Secrets** (Vercel, project `stock-recommendation-engine`, type Secret, Production only). A deployment captures them when it builds: redeploy after changing either.
+- `GH_DISPATCH_TOKEN`: the fine-grained GitHub token `engine-dispatch`. It has access to this repository only, with Actions read and write and Metadata read. Its expiry is recorded in CLAUDE.md, and the health check warns 14 days before it. The app's Refresh button and its run-status check use it too (`frontend/src/app/actions.ts`).
+- `CRON_SECRET`: a random string, for example `openssl rand -hex 32`, without spaces or quotes. Add it in Vercel, Settings, Environment Variables (Production, Sensitive), or with `vercel env add CRON_SECRET production`, then redeploy.
+
+**Rotate the token** (before its expiry, or at once if it leaks):
+1. GitHub, Settings, Developer settings, Fine-grained tokens: generate a new token with the same settings (this repository only; Actions read and write; Metadata read).
+2. Vercel: replace `GH_DISPATCH_TOKEN` (Production, Secret) and redeploy.
+3. Check the next dispatch: the function log shows `HTTP 204` and the new expiry. A run-status check from the app also works, and is read-only.
+4. Record the new expiry in CLAUDE.md. Revoke the old token in GitHub.
+
+**Turn the trigger off:** remove the `crons` entries from `frontend/vercel.json`, or disable them in the Vercel project's Cron Jobs settings, and redeploy. GitHub's crons keep running. If the trigger goes for good, revoke `GH_DISPATCH_TOKEN` and move the app's Refresh button to another token first.
+
+**Check it works:** in Actions, `workflow_dispatch` runs of `nightly_scan.yml` and `swing_signals.yml` appear at about 01:05-02:05 UTC, Tuesday to Saturday. The health check's deadline warnings should stop.

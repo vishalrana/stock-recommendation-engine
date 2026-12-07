@@ -8,7 +8,15 @@ on:
     # Second attempt: GitHub often starts the 01:00 run hours late or drops it. A scheduled run
     # exits at once when scan_log already holds a successful scan of the session.
     - cron: '0 4 * * 2-6'
-  workflow_dispatch: # Manual trigger from GitHub UI (always scans)
+  # A manual dispatch always scans; the Vercel trigger (frontend/vercel.json) sets skip_if_done, so it never
+  # scans a session that scan_log already holds as successful.
+  workflow_dispatch:
+    inputs:
+      skip_if_done:
+        description: 'Skip when scan_log already holds a successful scan of the latest session (the external trigger)'
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: nightly-scan
@@ -80,7 +88,7 @@ jobs:
           GITHUB_ACTIONS: 'true'
           PYTHONPATH: .
           MAX_PROVIDER_EARNINGS_FETCHES: '0'
-          SKIP_IF_SESSION_DONE: ${{ github.event_name == 'schedule' }}
+          SKIP_IF_SESSION_DONE: ${{ github.event_name == 'schedule' || inputs.skip_if_done == true }}
         run: |
           echo "Starting signal generation..."
           START_EPOCH=$(date +%s)

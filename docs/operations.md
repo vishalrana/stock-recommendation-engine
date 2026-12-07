@@ -101,7 +101,7 @@ When it fails:
 
 GitHub starts scheduled runs late, and the delay kept growing: a median of 9.2 h in the week of 2026-11-23, then 16 to 21+ h, with some runs never started. That cost the BUY decisions of whole sessions (`docs/research-history.md`, "Operations: external trigger, coverage audit and gaps"). So Vercel's cron now starts the runs, and GitHub's own schedules stay as a fallback.
 
-**Route.** `GET /api/cron/dispatch/<job>` on the Vercel app (`frontend/src/app/api/cron/dispatch/[job]/route.ts`; logic and tests in `frontend/src/lib/cron-dispatch.ts`, `frontend/tests/cron-dispatch.test.tsx`).
+**Route.** `GET /cron/dispatch/<job>` on the Vercel app (`frontend/src/app/cron/dispatch/[job]/route.ts`; logic and tests in `frontend/src/lib/cron-dispatch.ts`, `frontend/tests/cron-dispatch.test.tsx`). It is not under `app/api`: `scripts/test_decommissioning_and_recommendation_isolation.py` keeps that folder, where the old unauthenticated routes lived, empty.
 - It accepts only Vercel's cron calls, which send `Authorization: Bearer <CRON_SECRET>`. Anything else gets 401. Without `CRON_SECRET` or `GH_DISPATCH_TOKEN` it dispatches nothing and answers 503.
 - It calls GitHub's `workflow_dispatch` with `GH_DISPATCH_TOKEN`, then logs each dispatch's HTTP status and the token's expiry header (`GitHub-Authentication-Token-Expiration`). It never logs the token.
 

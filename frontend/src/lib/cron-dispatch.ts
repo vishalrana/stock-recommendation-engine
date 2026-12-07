@@ -1,5 +1,5 @@
 // External trigger (docs/operations.md, "External trigger"): Vercel cron (frontend/vercel.json) calls
-// /api/cron/dispatch/<job>, which starts the engine's GitHub workflows on time with GH_DISPATCH_TOKEN.
+// /cron/dispatch/<job>, which starts the engine's GitHub workflows on time with GH_DISPATCH_TOKEN.
 // GitHub's own schedules stay as a fallback; their late runs skip a session that is already done.
 
 export const REPO = 'vishalrana/stock-recommendation-engine';

@@ -1,7 +1,7 @@
 {
   "crons": [
-    { "path": "/api/cron/dispatch/daily", "schedule": "5 1 * * 2-6" },
-    { "path": "/api/cron/dispatch/health", "schedule": "10 14 * * *" },
-    { "path": "/api/cron/dispatch/saturday", "schedule": "20 12 * * 6" }
+    { "path": "/cron/dispatch/daily", "schedule": "5 1 * * 2-6" },
+    { "path": "/cron/dispatch/health", "schedule": "10 14 * * *" },
+    { "path": "/cron/dispatch/saturday", "schedule": "20 12 * * 6" }
   ]
 }

@@ -1433,7 +1433,7 @@ Every run that fetched the session's bar since 2026-12-01. "Without the bar" mea
 - Both sessions were saved by GitHub's late crons, not by the trigger.
 - Earlier decisions after a session's next open (forward test from 2026-10-19; `scan_log` times and SCAN `decided_at`): only session 2026-11-30. The runs dispatched on 2026-12-01 decided it after that day's 14:30 UTC open: nightly 46684557920 at 16:01 UTC (1 idea issued), swing 46684670099 at 16:24 (T, E, N, P) and 46698960225 at 17:33 (I). D10 is not retroactive: it stays as recorded.
 
-### Changes (D9, D10)
+### Changes (D9, D10; PR #99)
 
 - **Three attempts** (`frontend/vercel.json`): `daily-a` `5 23 * * 1-5`, `daily-b` `5 6 * * 2-6`, `daily-c` `5 10 * * 2-6`. Each dispatches what `daily` did: the nightly with `skip_if_done`, then the swing. These are the defaults. The diagnosis supports them: B and C fall in the window where every run so far had the bars, and A is a cheap early try that fails closed if the bars are missing. Separate paths per cron (`frontend/src/lib/cron-dispatch.ts`). Health moved to `10 15 * * *` (Vercel) and `7 15 * * *` (GitHub), after the latest session's deadline. Saturday and every GitHub cron are unchanged.
 - **Swing early exit:** when every sleeve's `processed_session` (`swing_sleeve_status`) is the latest completed session, the job stops after that read, before the price and SEC loads, and the workflow skips saving the cache. Before, every swing run took about 10 to 26 minutes.

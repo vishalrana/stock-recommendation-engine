@@ -64,7 +64,8 @@ class TestPartialSession(unittest.TestCase):
                           return_value=argparse.Namespace(dry_run=False, force_refresh=False, verbose=False,
                                                           cache_mode="incremental")):
                 from jobs.generate_signals import main
-                main()
+                with patch("jobs.generate_signals.past_next_open", return_value=False):   # D10 reads the real clock
+                    main()
             self.assertTrue(cm.refresh_with_actions.called, "the 95% without the session must be downloaded")
             args = cm.refresh_with_actions.call_args.args
             self.assertEqual(sorted(args[0]), TICKERS[1:])

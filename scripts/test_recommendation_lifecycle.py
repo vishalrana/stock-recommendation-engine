@@ -532,7 +532,8 @@ class TestRecommendationLifecycle(unittest.TestCase):
              patch("jobs.generate_signals.reconcile_recommendation_lifecycle") as mock_rec, \
              patch("argparse.ArgumentParser.parse_args", return_value=argparse.Namespace(dry_run=False, force_refresh=False, verbose=False, cache_mode="local")):
             from jobs.generate_signals import main
-            main()
+            with patch("jobs.generate_signals.past_next_open", return_value=False):   # D10 reads the real clock
+                main()
 
             self.assertTrue(mock_rec.called, "Production mode (dry_run=False) MUST call reconcile_recommendation_lifecycle()")
             _, kwargs = mock_rec.call_args
@@ -577,7 +578,8 @@ class TestRecommendationLifecycle(unittest.TestCase):
              patch("jobs.generate_signals.reconcile_recommendation_lifecycle") as mock_rec, \
              patch("argparse.ArgumentParser.parse_args", return_value=argparse.Namespace(dry_run=True, force_refresh=False, verbose=False, cache_mode="local")):
             from jobs.generate_signals import main
-            main()
+            with patch("jobs.generate_signals.past_next_open", return_value=False):   # D10 reads the real clock
+                main()
 
             self.assertFalse(mock_rec.called, "Dry-run mode (dry_run=True) must NEVER call reconcile_recommendation_lifecycle()")
             self.assertFalse(mock_signals_table.delete.called, "Dry-run mode must NEVER delete from signals table")

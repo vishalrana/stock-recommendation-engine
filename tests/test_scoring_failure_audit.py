@@ -53,7 +53,8 @@ class TestScoringFailureIsLogged(unittest.TestCase):
                 patch("argparse.ArgumentParser.parse_args",
                       return_value=argparse.Namespace(dry_run=False, force_refresh=False, verbose=False, cache_mode="local")):
             from jobs.generate_signals import main
-            main()
+            with patch("jobs.generate_signals.past_next_open", return_value=False):   # D10 reads the real clock
+                main()
         inserted = [r for c in tables["signals"].insert.call_args_list for r in c.args[0]]
         reasons = {r["ticker"]: r.get("rejection_reason") for r in inserted}
         self.assertEqual(reasons.get("AAPL"), "Validation failed: test feature missing")

@@ -1,15 +1,15 @@
 name: Workflow health
 
 # Daily check of the scheduled workflows (scripts/workflow_health.py), from GitHub's cron and from the
-# Vercel trigger (health job, 14:10 UTC). It fails, so GitHub emails the owner, when a scheduled workflow
-# is not active (one disabled for inactivity is re-enabled), when any of the last 10 sessions whose 18:00 UTC
-# next-day deadline has passed has an unrecorded miss (no scan_log row; a swing sleeve with neither a BUY
+# Vercel trigger (health job, 15:10 UTC). It fails, so GitHub emails the owner, when a scheduled workflow
+# is not active (one disabled for inactivity is re-enabled), when any of the last 10 sessions whose deadline,
+# its next open (D10), has passed has an unrecorded miss (no scan_log row; a swing sleeve with neither a BUY
 # decision nor a GAP line in its ledger file), or when a weekly run is missing. It warns on recorded gaps, on a
 # session not done by its deadline, and from 14 days before the GH_DISPATCH_TOKEN expiry in CLAUDE.md.
 
 on:
   schedule:
-    - cron: '7 14 * * *'   # 14:07 UTC, before the 14:30 UTC US open (13:30 UTC in summer)
+    - cron: '7 15 * * *'   # 15:07 UTC: after the latest session's deadline, the 14:30 UTC open (13:30 UTC in summer)
   workflow_dispatch:
 
 permissions:

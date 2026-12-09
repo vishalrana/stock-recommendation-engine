@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { JOBS, runCronJob } from '../src/lib/cron-dispatch';
 
 function fakeFetch(status = 204) {
@@ -44,4 +46,20 @@ test('cron: a failed dispatch is reported as 502, and health and saturday name t
   assert.strictEqual(out.status, 502);
   assert.deepStrictEqual(JOBS.saturday.map((d) => d.workflow), ['parity_replay.yml', 'forward_test_review.yml']);
   assert.deepStrictEqual(JOBS.health.map((d) => d.workflow), ['workflow_health.yml']);
+});
+
+test('cron: vercel.json holds three daily attempts (D9), health after the open, and only known jobs', () => {
+  const crons: { path: string; schedule: string }[] = JSON.parse(
+    readFileSync(join(__dirname, '..', 'vercel.json'), 'utf-8'),
+  ).crons;
+  const byJob = Object.fromEntries(crons.map((c) => [c.path.replace('/cron/dispatch/', ''), c.schedule]));
+  assert.deepStrictEqual(byJob, {
+    'daily-a': '5 23 * * 1-5', // the same evening, about 2-3 hours after the close
+    'daily-b': '5 6 * * 2-6',
+    'daily-c': '5 10 * * 2-6', // at least 3.5 hours before the open (2.5 in summer)
+    health: '10 15 * * *', // after the latest session's deadline, its next open (14:30 UTC, 13:30 in summer)
+    saturday: '20 12 * * 6',
+  });
+  for (const job of Object.keys(byJob)) assert.ok(JOBS[job], job);
+  for (const job of ['daily-a', 'daily-b', 'daily-c']) assert.strictEqual(JOBS[job], JOBS.daily);
 });

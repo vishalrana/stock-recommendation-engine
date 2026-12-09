@@ -43,6 +43,7 @@ from src.swing.exits import max_holding_sessions_for_sleeve, simulate_swing_trad
 from src.swing.ledger import native, record_ledger_entry, record_marker  # noqa: E402
 from src.swing.rules import SLEEVE_PRIORITY  # noqa: E402
 from src.outcome.outcome_calculator import rebase_levels  # noqa: E402
+from src.utils.market_date import next_open_utc  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("generate_swing_signals")
@@ -116,6 +117,20 @@ def gap_reason(s: date, job_last: Optional[date], last_bar: date, run_id: Option
     else:
         why = "no run processed this session before the next one; its exits were reconciled later"
     return f"No BUY decision: {why}. Run {run_id} processed {last_bar}. Forward-test gap; no backfill."
+
+
+def after_open_gaps(own: Dict[str, Optional[date]], session: date, now: datetime, cal) -> Optional[Dict[str, List[date]]]:
+    """D10 (2026-12-09): nothing is decided after a session's next open, when its fills had passed. None before
+    that open (the run decides as usual); after it, for each sleeve that has not decided the session, the sessions
+    that get GAP lines (any earlier undecided ones, then the session itself) and no BUYs."""
+    if now < next_open_utc(session):
+        return None
+    return {sl: missed_sessions(d, session, cal) + [session] for sl, d in own.items() if d is None or d < session}
+
+
+def open_gap_reason(session: date, opens: datetime, run_id: Optional[str]) -> str:
+    return (f"No BUY decision: the session's next open ({opens:%Y-%m-%d %H:%M} UTC) had passed when run {run_id} "
+            "reached its decision (D10). Forward-test gap; no backfill.")
 
 
 def simulate_row(r: Dict[str, Any], a, ctx):
@@ -285,6 +300,17 @@ def main() -> int:
                      and r.get("exit_date") and r["exit_date"] >= (session - timedelta(days=30)).isoformat()]
     issued_keys = {(r["sleeve"], r["ticker"], r["signal_date"]) for r in all_rows}
     status_rows = {r["sleeve"]: r for r in fetch_rows(client, "swing_sleeve_status")}
+    if not reads_only and all(d is not None and d >= session for d in processed_sessions(status_rows)[1].values()):
+        # D9: the first attempt with fresh data decided the session (or D10 recorded its gap): later attempts stop
+        # here, before the price and SEC loads. That run also reconciled the exits on the same bars.
+        logger.info("Every sleeve has decided session %s: nothing to do.", session)
+        if os.environ.get("GITHUB_OUTPUT"):
+            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+                f.write("skipped=true\n")
+        if os.environ.get("GITHUB_STEP_SUMMARY"):
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+                f.write(f"### Swing signals, session {session}\n\n- Every sleeve had already decided it: nothing to do.\n")
+        return 0
     ledger_keys = {ledger_key(r["session_date"], r["action"], r["sleeve"], r["ticker"], (r.get("details") or {}).get("signal_date"))
                    for r in fetch_rows(client, "swing_ledger") if r["action"] in ("BUY", "SELL")}
 
@@ -490,7 +516,20 @@ def main() -> int:
     ran: Dict[str, date] = {}
     run_id = os.environ.get("GITHUB_RUN_ID")
     gaps: Dict[str, List[date]] = {}
-    if not stale:
+    settled: Dict[str, date] = {}
+    opens = next_open_utc(session)
+    after_open = after_open_gaps(own, session, datetime.now(timezone.utc), ctx.cal)
+    if after_open is not None:
+        for sl, ds in after_open.items():                   # exits were reconciled above, as on every run
+            gaps[sl] = ds
+            for s in ds:
+                record_marker(s, "GAP", sl, run_id, reason=open_gap_reason(session, opens, run_id) if s == session
+                              else gap_reason(s, job_last, last_bar, run_id))
+            settled[sl] = session
+        health["d10_gap"] = {session.isoformat(): sorted(settled)}
+        logger.warning("[D10] Session %s's next open (%s UTC) has passed: GAP lines for %s, no BUYs.",
+                       session, opens.strftime("%Y-%m-%d %H:%M"), ", ".join(sorted(settled)) or "no sleeve")
+    elif not stale:
         closed_now = {s["id"] for s in sells if s["fill"] is not None}
         still_open = {(r["sleeve"], r["ticker"]) for r in open_rows if r["id"] not in closed_now}
         closes = recent_closed + [{"sleeve": s["sleeve"], "ticker": s["ticker"], "exit_date": s["exit_date"].isoformat()}
@@ -586,7 +625,9 @@ def main() -> int:
                 "details": {"u2": c.get("u2"), "u1": c.get("u1"), "last_session": last_bar.isoformat(), "stale": stale,
                             # the processed marker: the last session this sleeve's BUY scan ran on (read by the next run
                             # and by workflow_health.py)
-                            "processed_session": (ran.get(sl) or own.get(sl)).isoformat() if (ran.get(sl) or own.get(sl)) else None,
+                            # (or, after D10, the session it recorded as a gap)
+                            "processed_session": (ran.get(sl) or settled.get(sl) or own.get(sl)).isoformat()
+                            if (ran.get(sl) or settled.get(sl) or own.get(sl)) else None,
                             **({"processed_at": now} if sl in ran else
                                {k: v for k, v in ((status_rows.get(sl) or {}).get("details") or {}).items() if k == "processed_at"})},
                 "research_run_id": prov.get("github_run_id"), "last_evaluated_at": now,
@@ -626,6 +667,8 @@ def main() -> int:
                 + (", ".join(sl for sl in SLEEVES if (health.get(f'sleeve_{sl}') or {}).get('already_processed')) or "none"),
                 "- Earlier sessions without a BUY decision (GAP lines, no late BUYs): "
                 + ("; ".join(f"{d} ({', '.join(sls)})" for d, sls in health["gaps"].items()) or "none"),
+                *([f"- After session {session}'s next open ({opens:%Y-%m-%d %H:%M} UTC, D10): no BUYs; GAP lines for "
+                   + (", ".join(settled) or "no sleeve (all had decided)")] if "d10_gap" in health else []),
                 f"- New signals: {len(new_rows)}", ""]) + "\n")
     print("::notice title=Swing provider health::" + json.dumps(health, default=str)[:3500])
     logger.info("Swing signals done: %s", json.dumps(health, default=str)[:2000])

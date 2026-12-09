@@ -2,7 +2,9 @@ name: Daily Swing Signals Scanner
 
 # Nightly swing signals (jobs/generate_swing_signals.py), 01:20 UTC Tue-Sat, after the US close in
 # both summer (EDT) and winter (EST) time. Enabled 2026-10-14 after research run 38436737951 was
-# committed and dispatched run 38489334476 succeeded.
+# committed and dispatched run 38489334476 succeeded. Since 2026-12-09 the Vercel trigger's three
+# attempts a session start it first (D9); this cron is the last fallback. A run whose session every
+# sleeve has already decided stops before the price and SEC loads.
 
 on:
   schedule:
@@ -80,6 +82,7 @@ jobs:
           restore-keys: swing-live-v2-
 
       - name: Run Swing Signals Engine
+        id: run
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
@@ -121,7 +124,7 @@ jobs:
           retention-days: 90
 
       - name: Save swing live cache
-        if: always()
+        if: always() && steps.run.outputs.skipped != 'true'   # an attempt with nothing to do changed nothing
         uses: actions/cache/save@v4
         with:
           path: |

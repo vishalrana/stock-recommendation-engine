@@ -63,7 +63,8 @@ def _scan(n_tickers, n_stale, exclusions_path=None):
             patch("argparse.ArgumentParser.parse_args",
                   return_value=argparse.Namespace(dry_run=False, force_refresh=False, verbose=False, cache_mode="local")):
         from jobs.generate_signals import main
-        main()
+        with patch("jobs.generate_signals.past_next_open", return_value=False):   # D10 reads the real clock
+            main()
     return [c.args[0] for c in tables["scan_log"].upsert.call_args_list][-1]
 
 

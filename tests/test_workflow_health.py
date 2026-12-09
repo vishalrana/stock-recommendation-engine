@@ -110,7 +110,7 @@ def scan_log(rows):
 
 
 S = [dt.date(2026, 11, d) for d in (20, 23, 24, 25, 27, 30)] + [dt.date(2026, 12, d) for d in (1, 2, 3, 4)]
-NOW = T("2026-12-07T14:10")
+NOW = T("2026-12-07T15:10")                                                     # the health job's slot
 
 
 def ok_row(s, **kw):
@@ -129,8 +129,9 @@ def full_ledger(skip=()):
 
 class TestSessions(unittest.TestCase):
     def test_the_last_ten_sessions_past_their_deadline(self):
-        self.assertEqual(wh.checked_sessions(NOW), S)                          # Monday: Friday's deadline was Saturday 18:00
-        self.assertEqual(wh.checked_sessions(T("2026-12-05T17:00"))[-1], dt.date(2026, 12, 3))   # Friday's not yet due
+        self.assertEqual(wh.checked_sessions(NOW), S)                          # Monday: Friday's deadline was 14:30 UTC
+        self.assertEqual(wh.checked_sessions(T("2026-12-07T14:10"))[-1], dt.date(2026, 12, 3))   # Friday's not yet due
+        self.assertEqual(wh.checked_sessions(T("2026-12-05T17:00"))[-1], dt.date(2026, 12, 3))
 
 
 class TestMisses(unittest.TestCase):
@@ -193,13 +194,13 @@ class TestDeadlineAndToken(unittest.TestCase):
     def test_done_after_the_deadline_warns_whatever_ran_it(self):
         s = dt.date(2026, 12, 2)
         f, w, _ = wh.check_nightly(scan_log([ok_row(s, created_at="2026-12-02T22:45:44+00:00",
-                                                    updated_at="2026-12-03T19:05:00+00:00")]), [s])
-        self.assertEqual(w, ["nightly: session 2026-12-02 done at 2026-12-03 19:05 UTC, after its deadline (2026-12-03 18:00 UTC)"])
+                                                    updated_at="2026-12-03T15:05:00+00:00")]), [s])
+        self.assertEqual(w, ["nightly: session 2026-12-02 done at 2026-12-03 15:05 UTC, after its deadline (2026-12-03 14:30 UTC)"])
         f, w, _ = wh.check_nightly(scan_log([ok_row(s, created_at="2026-12-02T22:45:44+00:00")]), [s])   # no updated_at
         self.assertEqual(w, [])
         lines = [scan(s, sl) for sl in "TENP"] + [scan(s, "I", decided_at="2026-12-04T09:00:00+00:00")]
         f, w, _ = wh.check_swing(lambda d: lines, [s])
-        self.assertEqual(w, ["swing: session 2026-12-02 decided after its deadline (2026-12-03 18:00 UTC) for sleeve(s) I"])
+        self.assertEqual(w, ["swing: session 2026-12-02 decided after its deadline (2026-12-03 14:30 UTC) for sleeve(s) I"])
 
     def test_token_expiry_warns_from_14_days_before(self):
         md = "- **External trigger**: `GH_DISPATCH_TOKEN` (fine-grained) expires 2027-03-07 (GitHub's header)."
@@ -235,24 +236,34 @@ class TestDeadlineAndToken(unittest.TestCase):
 
 
 class TestDeadlineSession(unittest.TestCase):
-    """The session checked is the latest whose nightly and swing were due by 18:00 UTC the next day."""
+    """A session's deadline is its next open (D10); the session checked is the latest whose deadline has passed."""
 
     def test_weekday(self):
-        # Tue 2026-12-01: on time Monday's runs are not due until 18:00, so Friday's session is checked;
-        # 9 and 12 hours late (after Tuesday's 21:15 UTC close) it is Monday's, never Tuesday's
+        # Tue 2026-12-01: Monday's deadline is Tuesday's 14:30 UTC open, so before it Friday's session is checked
         self.assertEqual(wh.deadline_session(T("2026-12-01T14:07")), dt.date(2026, 11, 27))
-        self.assertEqual(wh.deadline_session(T("2026-12-01T23:07")), dt.date(2026, 11, 30))
+        self.assertEqual(wh.deadline_session(T("2026-12-01T14:29")), dt.date(2026, 11, 27))
+        self.assertEqual(wh.deadline_session(T("2026-12-01T14:30")), dt.date(2026, 11, 30))   # on the deadline
+        self.assertEqual(wh.deadline_session(T("2026-12-01T23:07")), dt.date(2026, 11, 30))   # Tuesday's not due
         self.assertEqual(wh.deadline_session(T("2026-12-02T02:07")), dt.date(2026, 11, 30))
-        # Monday 30 Nov, 9 hours late: Monday's own session closed but is not due; Friday's is
         self.assertEqual(wh.deadline_session(T("2026-11-30T23:07")), dt.date(2026, 11, 27))
 
-    def test_weekend(self):
-        # Sat 2026-11-28 on time: Friday's runs are due at 18:00, so Wednesday's (Thursday was Thanksgiving)
-        self.assertEqual(wh.deadline_session(T("2026-11-28T14:07")), dt.date(2026, 11, 25))
-        self.assertEqual(wh.deadline_session(T("2026-11-28T23:07")), dt.date(2026, 11, 27))
-        self.assertEqual(wh.deadline_session(T("2026-11-29T02:07")), dt.date(2026, 11, 27))
-        self.assertEqual(wh.deadline_session(T("2026-11-29T14:07")), dt.date(2026, 11, 27))
-        self.assertEqual(wh.deadline_session(T("2026-11-28T18:00")), dt.date(2026, 11, 27))   # on the deadline
+    def test_weekend_holiday_and_early_close(self):
+        # Fri 2026-11-27 closed early (13:00 ET); its deadline is still Monday's open. Wed 11-25's was Friday's
+        # open (Thursday was Thanksgiving)
+        self.assertEqual(wh.deadline_of(dt.date(2026, 11, 25)), T("2026-11-27T14:30"))
+        self.assertEqual(wh.deadline_of(dt.date(2026, 11, 27)), T("2026-11-30T14:30"))
+        self.assertEqual(wh.deadline_of(dt.date(2026, 12, 24)), T("2026-12-28T14:30"))   # early close, then Christmas
+        for now in ("2026-11-28T14:07", "2026-11-29T14:07", "2026-11-30T14:29"):
+            self.assertEqual(wh.deadline_session(T(now)), dt.date(2026, 11, 25), now)
+        self.assertEqual(wh.deadline_session(T("2026-11-30T15:07")), dt.date(2026, 11, 27))
+
+    def test_daylight_saving_time(self):
+        # The US moves to summer time on Sun 2027-03-14: Friday's deadline is Monday 13:30 UTC, not 14:30
+        self.assertEqual(wh.deadline_of(dt.date(2027, 3, 12)), T("2027-03-15T13:30"))
+        self.assertEqual(wh.deadline_of(dt.date(2027, 3, 11)), T("2027-03-12T14:30"))
+        self.assertEqual(wh.deadline_session(T("2027-03-15T13:29")), dt.date(2027, 3, 11))
+        self.assertEqual(wh.deadline_session(T("2027-03-15T13:31")), dt.date(2027, 3, 12))
+        self.assertEqual(wh.deadline_of(dt.date(2026, 10, 30)), T("2026-11-02T14:30"))   # back to winter time
 
 
 if __name__ == "__main__":

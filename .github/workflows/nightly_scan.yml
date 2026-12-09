@@ -8,8 +8,10 @@ on:
     # Second attempt: GitHub often starts the 01:00 run hours late or drops it. A scheduled run
     # exits at once when scan_log already holds a successful scan of the session.
     - cron: '0 4 * * 2-6'
-  # A manual dispatch always scans; the Vercel trigger (frontend/vercel.json) sets skip_if_done, so it never
-  # scans a session that scan_log already holds as successful.
+  # A manual dispatch always scans; the Vercel trigger (frontend/vercel.json, three attempts a session, D9) sets
+  # skip_if_done, so it never scans a session that scan_log already holds as successful. Every run (cron or
+  # dispatch) scans nothing once the session's next open has passed (D10): a session without a scan_log row
+  # then gets a `missed` row. These crons are the last fallback.
   workflow_dispatch:
     inputs:
       skip_if_done:

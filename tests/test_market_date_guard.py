@@ -64,7 +64,8 @@ class TestStaleRun(unittest.TestCase):
                 patch("argparse.ArgumentParser.parse_args",
                       return_value=argparse.Namespace(dry_run=False, force_refresh=False, verbose=False, cache_mode="local")):
             from jobs.generate_signals import main
-            main()
+            with patch("jobs.generate_signals.past_next_open", return_value=False):   # D10 reads the real clock
+                main()
         self.assertTrue(rec.called, "lifecycle must still be reconciled on stale data")
         logged = [c.args[0] for c in tables["scan_log"].upsert.call_args_list]
         self.assertTrue(logged, "the scan must be logged")

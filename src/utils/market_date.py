@@ -70,6 +70,13 @@ def latest_completed_session(now: Optional[datetime.datetime] = None) -> datetim
     return k
 
 
+def next_open_utc(session: datetime.date) -> datetime.datetime:
+    """09:30 ET on the NYSE session after `session`, in UTC: the fill of a decision made at its close, and the
+    deadline after which nothing is decided for it (D10, 2026-12-09). Early closes never move an open."""
+    nxt = session_on_or_after(session + datetime.timedelta(days=1))
+    return datetime.datetime.combine(nxt, datetime.time(9, 30), EASTERN_TZ).astimezone(UTC_TZ)
+
+
 def get_trading_days_ago(n_days: int, as_of: Optional[datetime.date] = None) -> datetime.date:
     """
     Calculate the date approximately n trading days in the past from as_of (skipping weekends).

@@ -27,7 +27,7 @@ import json
 import time
 import logging
 import argparse
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from io import StringIO
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -2371,6 +2371,44 @@ def session_already_succeeded() -> bool:
     return False
 
 
+def past_next_open(now: Optional[datetime] = None, client=None, dry_run: bool = False) -> bool:
+    """
+    D10 (2026-12-09): nothing is decided after a session's next open; its fills had passed. True when the latest
+    completed session's next open has passed: the run then scans nothing. A session without a scan_log row gets
+    a not-success `missed` row; an existing row (a success, or a stale_data or other attempt that already records
+    the gap and its cause) is left as it is.
+    """
+    from src.utils.market_date import latest_completed_session, next_open_utc
+    now = now or datetime.now(timezone.utc)
+    session = latest_completed_session(now)
+    opens = next_open_utc(session)
+    if now < opens:
+        return False
+    try:
+        client = client or get_client()
+        rows = client.table("scan_log").select("status").eq("scan_date", session.isoformat()).execute().data or []
+    except Exception as e:
+        logger.error("[D10] Session %s's next open (%s UTC) has passed and scan_log is unreadable (%s): nothing "
+                     "scanned, nothing recorded.", session, opens.strftime("%Y-%m-%d %H:%M"), e)
+        return True
+    if rows:
+        logger.info("[D10] Session %s's next open (%s UTC) has passed; scan_log already records it (%s): nothing to do.",
+                    session, opens.strftime("%Y-%m-%d %H:%M"), rows[0].get("status"))
+        return True
+    row = {"scan_date": session.isoformat(), "status": "missed", "tickers_scanned": 0, "signals_generated": 0,
+           "signals_qualified": 0, "signals_recommended": 0, "updated_at": now.isoformat(),
+           "error_message": f"No scan: this run started after the session's next open ({opens:%Y-%m-%d %H:%M} UTC). "
+                            "Forward-test gap; no backfill (D10)."}
+    logger.warning("[D10] Session %s's next open (%s UTC) has passed with no scan: recording it as missed.",
+                   session, opens.strftime("%Y-%m-%d %H:%M"))
+    if dry_run:
+        logger.info("[DRY RUN] Skipped writing scan_log row: %s", row)
+    else:
+        write_with_missing_column_retry(lambda r: client.table("scan_log").upsert(r, on_conflict="scan_date").execute(),
+                                        row, allowed_to_drop={"updated_at"})
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description="Generate Nightly Stock Signals")
     parser.add_argument("--dry-run", action="store_true", help="Run scan logic without writing to database")
@@ -2420,7 +2458,9 @@ def main():
         if flat_tickers:
             sanitized_tickers = sorted(list(set(flat_tickers)))
 
-    if os.environ.get("SKIP_IF_SESSION_DONE") == "true" and not sanitized_tickers and session_already_succeeded():
+    # A whole-universe scan decides a session: never after its next open (D10). Refresh (--tickers) is not one.
+    if not sanitized_tickers and (past_next_open(dry_run=getattr(args, "dry_run", False)) or (
+            os.environ.get("SKIP_IF_SESSION_DONE") == "true" and session_already_succeeded())):
         if os.environ.get("GITHUB_OUTPUT"):
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
                 f.write("skipped=true\n")

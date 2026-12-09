@@ -95,6 +95,60 @@ class TestDecisionLines(unittest.TestCase):
         self.assertEqual(differences(exp, effective(events)), [])            # only the BUY counts
 
 
+def utc(s):
+    from datetime import datetime, timezone
+    return datetime.fromisoformat(s).replace(tzinfo=timezone.utc)
+
+
+class TestAttemptsAndTheNextOpen(unittest.TestCase):
+    """D9: a later attempt stops before any download once every sleeve decided the session. D10: after the
+    session's next open nothing is decided; undecided sleeves get GAP lines instead."""
+
+    def test_a_run_at_14_00_decides_and_one_at_15_00_records_the_gap(self):
+        from jobs.generate_swing_signals import SLEEVES, after_open_gaps, open_gap_reason
+        from src.utils.market_date import next_open_utc
+        s = date(2026, 12, 7)                                                  # Monday; Tuesday opens 14:30 UTC
+        own = dict({sl: date(2026, 12, 4) for sl in SLEEVES}, T=s, I=date(2026, 12, 3))   # T decided; I missed Friday
+        self.assertIsNone(after_open_gaps(own, s, utc("2026-12-08T14:00"), CAL))
+        self.assertEqual(after_open_gaps(own, s, utc("2026-12-08T15:00"), CAL),
+                         {"E": [s], "N": [s], "P": [s], "I": [date(2026, 12, 4), s]})
+        self.assertIn("next open (2026-12-08 14:30 UTC) had passed when run 77",
+                      open_gap_reason(s, next_open_utc(s), "77"))
+        # Summer time (the open is 13:30 UTC) and an early close (Fri 2026-11-27: Monday's open still decides)
+        self.assertIsNotNone(after_open_gaps({"T": None}, date(2027, 3, 15), utc("2027-03-16T13:45"), CAL))
+        self.assertIsNone(after_open_gaps({"T": None}, date(2027, 3, 15), utc("2027-03-16T13:29"), CAL))
+        self.assertIsNone(after_open_gaps({"T": None}, date(2026, 11, 27), utc("2026-11-30T14:29"), CAL))
+        self.assertEqual(after_open_gaps({"T": None}, date(2026, 11, 27), utc("2026-11-30T14:30"), CAL),
+                         {"T": [date(2026, 11, 27)]})
+
+    def test_a_later_attempt_stops_before_the_price_and_sec_loads(self):
+        import jobs.generate_swing_signals as job
+        from src.swing import live
+        s = date(2026, 12, 7)
+        status = {sl: {"sleeve": sl, "details": {"last_session": "2026-12-07", "processed_session": "2026-12-07"}}
+                  for sl in job.SLEEVES}
+
+        def rows(_client, table, **_):
+            return list(status.values()) if table == "swing_sleeve_status" else []
+
+        def run():
+            with tempfile.TemporaryDirectory() as tmp, \
+                    unittest.mock.patch.dict(os.environ, {"GITHUB_OUTPUT": os.path.join(tmp, "out")}), \
+                    unittest.mock.patch.object(sys, "argv", ["generate_swing_signals.py"]), \
+                    unittest.mock.patch.object(job, "load_config", return_value=({sl: {"status": "SHADOW"} for sl in job.SLEEVES}, {})), \
+                    unittest.mock.patch.object(job, "client_or_none", return_value=object()), \
+                    unittest.mock.patch.object(job, "fetch_rows", side_effect=rows), \
+                    unittest.mock.patch.object(live, "latest_completed_session", return_value=s), \
+                    unittest.mock.patch.object(live, "update_live_prices", side_effect=RuntimeError("prices loaded")):
+                rc = job.main()
+                return rc, open(os.path.join(tmp, "out")).read()
+
+        self.assertEqual(run(), (0, "skipped=true\n"))
+        status["I"]["details"]["processed_session"] = "2026-12-04"          # one sleeve still to decide: carry on
+        with self.assertRaisesRegex(RuntimeError, "prices loaded"):
+            run()
+
+
 def asset(lows, closes):
     idx = pd.bdate_range("2026-11-02", periods=len(closes))
     c = np.array(closes, float)

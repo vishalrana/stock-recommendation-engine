@@ -1,8 +1,9 @@
 """
-Workflow health check (.github/workflows/workflow_health.yml: GitHub cron 14:07 UTC, and the Vercel
-trigger's health job, 14:10 UTC)
+Workflow health check (.github/workflows/workflow_health.yml: GitHub cron 15:07 UTC, and the Vercel
+trigger's health job, 15:10 UTC)
 ===================================================================================================
-A session S is due by its deadline, 18:00 UTC the day after S. Each run checks the last 10 sessions whose
+A session S is due by its deadline, its next open (09:30 ET on the next NYSE session; D10, 2026-12-09:
+nothing is decided after it). Each run checks the last 10 sessions whose
 deadline has passed (CHECKED_SESSIONS). It fails, so GitHub emails the owner, and writes a job summary when:
   - a scheduled workflow is not active. GitHub disables a public repo's scheduled workflows after
     60 days without activity (disabled_inactivity): those are re-enabled through the API and still
@@ -38,7 +39,6 @@ sys.path.insert(0, PROJECT_ROOT)
 UTC = dt.timezone.utc
 REPO = os.environ.get("GITHUB_REPOSITORY", "vishalrana/stock-recommendation-engine")
 WEEKLY = ("parity_replay.yml", "refresh_earnings.yml", "price_refresh_timing.yml", "forward_test_review.yml")
-DEADLINE = dt.time(18, 0)   # UTC, on the calendar day after the session
 CHECKED_SESSIONS = 10
 SLEEVES = ("T", "E", "N", "P", "I")
 LEDGER_REF = "origin/signals-ledger"
@@ -47,10 +47,10 @@ TOKEN_EXPIRY = re.compile(r"GH_DISPATCH_TOKEN[^\n]*?expires (\d{4}-\d{2}-\d{2})"
 
 
 def deadline_session(now: dt.datetime) -> dt.date:
-    """The latest NYSE session whose nightly and swing were due (18:00 UTC the day after it) by `now`."""
+    """The latest NYSE session whose nightly and swing were due (by its next open) by `now`."""
     from src.utils.market_date import is_nyse_session, latest_completed_session
     s = latest_completed_session(now)
-    while dt.datetime.combine(s + dt.timedelta(days=1), DEADLINE, UTC) > now:
+    while deadline_of(s) > now:
         s -= dt.timedelta(days=1)
         while not is_nyse_session(s):
             s -= dt.timedelta(days=1)
@@ -70,7 +70,9 @@ def checked_sessions(now: dt.datetime, n: int = CHECKED_SESSIONS) -> List[dt.dat
 
 
 def deadline_of(session: dt.date) -> dt.datetime:
-    return dt.datetime.combine(session + dt.timedelta(days=1), DEADLINE, UTC)
+    """The session's next open (D10): DST and holidays from the NYSE calendar; early closes never move it."""
+    from src.utils.market_date import next_open_utc
+    return next_open_utc(session)
 
 
 def crons(root: str = PROJECT_ROOT) -> Dict[str, List[str]]:
@@ -305,8 +307,8 @@ def run_checks(gh, client, now: dt.datetime, sessions: Sequence[dt.date], schedu
 def summary(now: dt.datetime, sessions: Sequence[dt.date], fails: List[str], warns: List[str], notes: List[str],
             sent: str) -> str:
     lines = [f"### Workflow health {now:%Y-%m-%d %H:%M} UTC: {'FAILED' if fails else 'OK'}", "",
-             f"Sessions checked: {sessions[0]} to {sessions[-1]} (the last {len(sessions)} whose deadline, 18:00 UTC "
-             f"the next day, has passed).", ""]
+             f"Sessions checked: {sessions[0]} to {sessions[-1]} (the last {len(sessions)} whose deadline, the next "
+             f"open, has passed).", ""]
     for title, items in (("Failures", fails), ("Warnings (no failure)", warns), ("Checked", notes)):
         if items:
             lines += [f"**{title}**", ""] + [f"- {x}" for x in items] + [""]

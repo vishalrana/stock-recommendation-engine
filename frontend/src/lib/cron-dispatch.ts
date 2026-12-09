@@ -7,11 +7,18 @@ export const REPO = 'vishalrana/stock-recommendation-engine';
 export type Dispatch = { workflow: string; inputs: Record<string, string> };
 
 // Inputs reproduce each workflow's scheduled behaviour.
+const DAILY: Dispatch[] = [
+  { workflow: 'nightly_scan.yml', inputs: { skip_if_done: 'true' } }, // never scans a session twice
+  { workflow: 'swing_signals.yml', inputs: { dry_run: 'false' } },    // stops at once when every sleeve decided it
+];
+
 export const JOBS: Record<string, Dispatch[]> = {
-  daily: [
-    { workflow: 'nightly_scan.yml', inputs: { skip_if_done: 'true' } }, // never scans a session twice
-    { workflow: 'swing_signals.yml', inputs: { dry_run: 'false' } },    // a processed session issues nothing again
-  ],
+  daily: DAILY,
+  // Three attempts a session (D9, frontend/vercel.json): the first with fresh data decides it; the others exit
+  // at once. Separate paths, one cron each.
+  'daily-a': DAILY,
+  'daily-b': DAILY,
+  'daily-c': DAILY,
   health: [{ workflow: 'workflow_health.yml', inputs: {} }],
   saturday: [
     { workflow: 'parity_replay.yml', inputs: {} },                       // the week's latest successful session

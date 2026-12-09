@@ -1383,3 +1383,62 @@ The user's operations prompt of 2026-12-07 covered an external trigger (D6), rec
 | 47502397221 | 2026-12-04 | no | complete | same |
 
 No run since #91 hung in the insider step.
+
+## Operations: stale prices at 01:57 UTC, three attempts a session, nothing decided after the next open (2026-12-09)
+
+The user's operations prompt of 2026-12-09: find out why the Vercel-triggered runs at 01:57 UTC found stale prices, then have each session decided by the first run with fresh data before its next open. Decisions D9 (several idempotent Vercel attempts a session; GitHub's crons the last fallback) and D10 (nothing is decided after a session's next open, 09:30 ET; a later run records a gap). Tooling, scheduling and records only: no strategy rule, threshold, scoring input, evidence file or pre-registered file changed, and no forward-test return was computed.
+
+- **STOP check:** no pre-registered file defines how a decision after the next open is treated. `docs/forward-test-reviews.md` counts "Ideas issued by a successful nightly"; `docs/swing-program.md` sets "Fill = open of session t+1", which D10 follows.
+
+### Diagnosis (read only, from the run logs)
+
+Every run that fetched the session's bar since 2026-12-01. "Without the bar" means Yahoo answered without it; no run logged a 429, "Too Many Requests" or a yfinance rate-limit error. Swing counts (≈) come from the run's `fresh_pct` (recently trading U1 tickers). Runs marked * fetched only the tickers still lacking the bar; their counts are after the run.
+
+| Run | Job | Start UTC | Start ET | Session | Tickers | Bar present | Without the bar | Rate limited | Other error or timeout | Fresh % | SPY | Result |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 46759251697 | nightly | 12-01 22:23 | 17:23 | 12-01 | 5,583 | 5,417 | 166 | 0 | 0 | 97.0 | stale (11-30) | `stale_data` |
+| 46986552488 | nightly | 12-02 22:35 | 17:35 | 12-02 | 5,580 | 5,436 | 144 | 0 | 0 | 97.4 | stale (12-01) | `stale_data` |
+| 46987928678 | swing | 12-02 22:44 | 17:44 | 12-02 | 5,579 | ≈5,435 | ≈143 | 0 | 1 | 97.41 | present | decided |
+| 47028671357* | nightly | 12-03 03:34 | 22:34 | 12-02 | 5,580 | 5,578 | 2 | 0 | 0 | 100.0 | present | success |
+| 47247460005 | nightly | 12-04 01:54 | 20:54 | 12-03 | 5,580 | 469 | 5,111 | 0 | 0 | 8.4 | stale (12-02) | `stale_data` |
+| 47248077397 | swing | 12-04 01:59 | 20:59 | 12-03 | 5,579 | ≈438 | ≈5,141 | 0 | 0 | 7.85 | stale (12-02) | stale |
+| 47271019589* | nightly | 12-04 05:03 | 00:03 | 12-03 | 5,580 | 5,575 | 5 | 0 | 0 | 99.9 | present | success |
+| 47501532356 | nightly | 12-05 08:55 | 03:55 | 12-04 | about 5,580 | all but 2 | 2 | 0 | 0 | 100.0 | present | success |
+| 47502397221 | swing | 12-05 09:05 | 04:05 | 12-04 | 5,578 | ≈5,577 | ≈1 | 0 | 0 | 99.98 | present | decided |
+| 47966880435 | nightly | 12-08 01:57 | 20:57 | 12-07 | 5,578 | 464 | 5,114 | 0 | 0 | 8.3 | stale (12-04) | `stale_data` |
+| 47966883096 | swing | 12-08 01:57 | 20:57 | 12-07 | 5,577 | ≈436 | ≈5,141 | 0 | 0 | 7.82 | stale (12-04) | stale |
+| 48052974389* | nightly | 12-08 11:46 | 06:46 | 12-07 | 5,578 | 5,577 | 1 | 0 | 0 | 100.0 | present | success |
+| 48053909918 | swing | 12-08 11:52 | 06:52 | 12-07 | 5,577 | 5,577 | 0 | 0 | 0 | 100.0 | present | decided |
+| 48209133913 | nightly | 12-09 01:57 | 20:57 | 12-08 | 5,578 | 2,656 | 2,922 | 0 | 0 | 47.6 | present | `stale_data` |
+| 48209136687 | swing | 12-09 01:57 | 20:57 | 12-08 | 5,577 | ≈2,639 | ≈2,938 | 0 | 0 | 47.32 | present | stale (below 95%) |
+| 48302865990* | nightly | 12-09 12:33 | 07:33 | 12-08 | 5,575 | 5,574 | 0 | 0 | 1 | 100.0 | present | success |
+| 48305167747 | swing | 12-09 12:46 | 07:46 | 12-08 | 5,574 | 5,574 | 0 | 0 | 16 | 100.0 | present | decided |
+
+- 48305167747's 16 failed fetches (14 timeouts or failed time-zone lookups, among them SPY, after an "Invalid Crumb" 401; 2 with no rows) were all tickers whose 12-08 bar the 01:57 run had already cached.
+- **Fetch windows** (yfinance 1.7.0 reads a date string as midnight in the exchange's time zone, New York, and a missing `end` as now). Nightly: `start` = last cached − 7 days, `end` = the session + 1 day, so 12-08 00:00 ET for session 12-07 at both 01:57 and 11:46 UTC. Swing: `start` = last bar − 7 days, no `end`: up to the moment of the request, after the close either way. The nightly's SPY check (`src/regime.py`): `end` = the runner's UTC date, 12-08 at both times. Every window covers the session's bar at 01:57 UTC as at 11:50 UTC.
+- **Verdict: the data was not yet published; not throttling, not our date handling.**
+  - Around 21:00 ET (20:54–20:59) Yahoo's bar for the session was missing for 92%, 92% and 52% of tickers on three sessions, in both jobs.
+  - Not throttling: no run logged a rate-limit error, and the stale runs logged no error besides SVA's (a delisted ticker) "no price data". The fresh run 48305167747 hit timeouts and a 401 and still had every bar.
+  - Not our dates: the windows were the same in the stale and fresh runs, and runs already on the next UTC day at 22:34 ET and 00:03 ET were complete.
+  - About 1.5 hours after the close the bars were 97% there (the nightly's 1% rule made those runs `stale_data`; the swing's 95% rule decided). From 22:34 ET on they were complete.
+  - Why Yahoo drops them around 21:00 ET is not visible from our side.
+
+### 2026-12-07 and 2026-12-08
+
+| Session | Ideas (`scan_log`) | Swing | After the next open? |
+|---|---|---|---|
+| 2026-12-07 (Mon) | `stale_data` at 02:07 UTC 12-08 (47966880435), then `success` at 11:53 UTC (48052974389, GitHub's late cron); 0 ideas. GitHub's next cron run (48091829790, 15:18 UTC) found the success and stopped. | stale at 01:57 (47966883096: reconcile only, nothing pushed); decided at 12:15 UTC by 48053909918 (GitHub's cron, 10.5 h late): SCAN lines for all five sleeves, 26 BUYs (T 17, E 2, I 4, P 3), 7 SELLs (ledger commit `f58deb2`) | No: decided before the 14:30 UTC open |
+| 2026-12-08 (Tue) | `stale_data` at 02:04 UTC 12-09 (48209133913), then `success` at 12:39 UTC (48302865990, GitHub's cron); 0 ideas | stale at 01:57 (48209136687): 8 SELLs only (`d730f7b`); decided at 12:54 UTC by 48305167747 (GitHub's cron, not a manual run): SCAN lines for all five sleeves, 12 BUYs (T 9, P 3), 2 more SELLs (`98c71bf`) | No: decided before the 14:30 UTC open |
+
+- Both sessions were saved by GitHub's late crons, not by the trigger.
+- Earlier decisions after a session's next open (forward test from 2026-10-19; `scan_log` times and SCAN `decided_at`): only session 2026-11-30. The runs dispatched on 2026-12-01 decided it after that day's 14:30 UTC open: nightly 46684557920 at 16:01 UTC (1 idea issued), swing 46684670099 at 16:24 (T, E, N, P) and 46698960225 at 17:33 (I). D10 is not retroactive: it stays as recorded.
+
+### Changes (D9, D10)
+
+- **Three attempts** (`frontend/vercel.json`): `daily-a` `5 23 * * 1-5`, `daily-b` `5 6 * * 2-6`, `daily-c` `5 10 * * 2-6`. Each dispatches what `daily` did: the nightly with `skip_if_done`, then the swing. These are the defaults. The diagnosis supports them: B and C fall in the window where every run so far had the bars, and A is a cheap early try that fails closed if the bars are missing. Separate paths per cron (`frontend/src/lib/cron-dispatch.ts`). Health moved to `10 15 * * *` (Vercel) and `7 15 * * *` (GitHub), after the latest session's deadline. Saturday and every GitHub cron are unchanged.
+- **Swing early exit:** when every sleeve's `processed_session` (`swing_sleeve_status`) is the latest completed session, the job stops after that read, before the price and SEC loads, and the workflow skips saving the cache. Before, every swing run took about 10 to 26 minutes.
+- **D10, swing** (`after_open_gaps`, checked at decision time): after the session's next open, each sleeve that has not decided it gets GAP lines for it and for any earlier undecided session, and no BUYs. Exits still reconcile. The sleeve's `processed_session` moves on to the session, so later runs stop early.
+- **D10, nightly** (`past_next_open`, checked at the start): after the next open a whole-universe run scans nothing. A session without a `scan_log` row gets `missed` (counts 0, "No scan: this run started after the session's next open (... UTC). Forward-test gap; no backfill (D10)."). An existing row is kept: a `success` was decided, and a `stale_data` row already records the gap with its cause. Refresh (`--tickers`) is not affected.
+- **Health check:** a session's deadline is its next open (`next_open_utc` in `src/utils/market_date.py`: NYSE holidays and DST; early closes never move an open), instead of 18:00 UTC the next day.
+- Unchanged: the nightly's 1% and the swing's 95% freshness rules, every strategy rule and evidence file.
+- **Observation (not changed, per the prompt):** on time, GitHub's fallback crons (nightly 01:00 and 04:00 UTC, swing 01:20 UTC) fall at 20:00–23:00 ET, around the window where Yahoo lacked the bars. They worked only because GitHub started them hours late.

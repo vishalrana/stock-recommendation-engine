@@ -121,5 +121,25 @@ class TestEvidenceAndDryRun(unittest.TestCase):
         self.assertIn("## Swing sleeves (report only)", text)
 
 
+class TestSwingSecondary(unittest.TestCase):
+    """Swing 2026-11-30 (decided after its next open, with no later bar) stays in the report; a secondary table
+    shows the same measures without it. The Ideas measures and the decision are unchanged."""
+
+    def test_the_secondary_table_drops_only_2026_11_30(self):
+        rows = [{"id": k, "sleeve": "T", "status": "closed", "beta_adj_pct": 1.0 if k < 3 else -1.0,
+                 "signal_date": "2026-11-30" if k < 3 else "2026-11-27"} for k in range(8)]
+        rows.append({"id": 8, "sleeve": "P", "status": "open", "beta_adj_pct": None, "signal_date": "2026-11-30"})
+        rep = ftr.swing_report(rows, {8: 0.5}, {})
+        self.assertEqual((rep["T"]["signals"], rep["T"]["closed"], rep["T"]["M2"]), (8, 8, -2.0))
+        self.assertEqual((rep["T"]["secondary"]["signals"], rep["T"]["secondary"]["M2"]), (5, -5.0))
+        self.assertEqual((rep["P"]["open"], rep["P"]["secondary"]["open"]), (1, 0))
+        self.assertEqual(rep["E"]["secondary"]["signals"], 0)
+        text = ftr.dry_run(date(2027, 1, 16))
+        self.assertIn("Swing sleeves, secondary: excludes 2026-11-30 (decided after its next open); "
+                      "not part of the pre-registered verdict:", text)
+        self.assertEqual(text.count("| Sleeve | Signals |"), 2)
+        self.assertEqual(text.count("| Ideas |"), 1)                             # the Ideas measures: no secondary
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1099,6 +1099,14 @@ def run_scan(
     import datetime as dt_module
     scan_date_dt = dt_module.datetime.fromisoformat(market_data_date).date() if isinstance(market_data_date, str) else market_data_date
 
+    def crossed_open() -> bool:
+        """D10, second check, right before a whole-universe run writes for its session: True (nothing to write) when
+        the session's next open passed while it ran."""
+        if past_next_open(dry_run=dry_run, session=scan_date_dt):
+            mark_skipped()
+            return True
+        return False
+
     logger.info("Market data date: %s | Execution timestamp (UTC): %s", market_data_date, scan_execution_timestamp)
 
     use_hmm = os.environ.get("USE_HMM", "false").lower() == "true"
@@ -1148,6 +1156,8 @@ def run_scan(
             logger.error("Could not read open ideas for lifecycle tracking: %s", open_err)
             target_tickers = []
         if not target_tickers:
+            if crossed_open():
+                return None
             return record_universe_unavailable(None if dry_run else get_client(), signal_date, regime_str, dry_run, 0)
         is_targeted = True
     if is_targeted:
@@ -2064,6 +2074,8 @@ def run_scan(
 
     if is_targeted:
         logger.info(f"[TARGETED REFRESH] Finished evaluating {len(tickers)} current ideas. Qualified: {sorted(list(qualified_tickers))}")
+        if universe_unavailable and crossed_open():   # a Refresh (--tickers) is not a session decision
+            return None
         if dry_run:
             logger.info("[DRY RUN] Targeted refresh: would reconcile active recommendations against qualified tickers.")
         else:
@@ -2103,6 +2115,8 @@ def run_scan(
             "disqualification_reasons": disqualification_reasons,
         }
 
+    if crossed_open():   # no lifecycle, signals, history, exclusions or scan_log for the session (a gap gets `missed`)
+        return None
     if dry_run:
         logger.info(f"[DRY RUN] Qualified tickers tonight ({len(qualified_tickers)}): {sorted(list(qualified_tickers))}")
         logger.info("[DRY RUN] Would reconcile active recommendations against qualified tickers and market quotes.")
@@ -2371,19 +2385,31 @@ def session_already_succeeded() -> bool:
     return False
 
 
-def past_next_open(now: Optional[datetime] = None, client=None, dry_run: bool = False) -> bool:
+def mark_skipped() -> None:
+    """Tell nightly_scan.yml this run decided nothing (its outcome-validation job is skipped)."""
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+            f.write("skipped=true\n")
+
+
+def past_next_open(now: Optional[datetime] = None, client=None, dry_run: bool = False, session=None) -> bool:
     """
     D10 (2026-12-09): nothing is decided after a session's next open; its fills had passed. True when the latest
     completed session's next open has passed: the run then scans nothing. A session without a scan_log row gets
     a not-success `missed` row; an existing row (a success, or a stale_data or other attempt that already records
-    the gap and its cause) is left as it is.
+    the gap and its cause) is left as it is. With `session` (the run's own), it is the second check, made right
+    before a scan that started earlier writes its results: True means the run crossed the open and writes none.
     """
     from src.utils.market_date import latest_completed_session, next_open_utc
     now = now or datetime.now(timezone.utc)
-    session = latest_completed_session(now)
+    crossed = session is not None
+    session = session or latest_completed_session(now)
     opens = next_open_utc(session)
     if now < opens:
         return False
+    if crossed:
+        logger.warning("[D10] This run crossed session %s's next open (%s UTC) before writing its results: "
+                       "nothing written for the session.", session, opens.strftime("%Y-%m-%d %H:%M"))
     try:
         client = client or get_client()
         rows = client.table("scan_log").select("status").eq("scan_date", session.isoformat()).execute().data or []
@@ -2461,9 +2487,7 @@ def main():
     # A whole-universe scan decides a session: never after its next open (D10). Refresh (--tickers) is not one.
     if not sanitized_tickers and (past_next_open(dry_run=getattr(args, "dry_run", False)) or (
             os.environ.get("SKIP_IF_SESSION_DONE") == "true" and session_already_succeeded())):
-        if os.environ.get("GITHUB_OUTPUT"):
-            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
-                f.write("skipped=true\n")
+        mark_skipped()
         return
 
     run_scan(

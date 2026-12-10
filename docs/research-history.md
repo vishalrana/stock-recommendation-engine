@@ -1442,3 +1442,79 @@ Every run that fetched the session's bar since 2026-12-01. "Without the bar" mea
 - **Health check:** a session's deadline is its next open (`next_open_utc` in `src/utils/market_date.py`: NYSE holidays and DST; early closes never move an open), instead of 18:00 UTC the next day.
 - Unchanged: the nightly's 1% and the swing's 95% freshness rules, every strategy rule and evidence file.
 - **Observation (not changed, per the prompt):** on time, GitHub's fallback crons (nightly 01:00 and 04:00 UTC, swing 01:20 UTC) fall at 20:00–23:00 ET, around the window where Yahoo lacked the bars. They worked only because GitHub started them hours late.
+
+## Operations: attempt A's first night, A at 04:05 UTC, the nightly's second D10 check, session 2026-11-30 (2026-12-10)
+
+The user's operations prompt of 2026-12-10. Tooling, scheduling and records only: no strategy rule, threshold, scoring input, evidence file or pre-registered file changed. No forward-test return was computed or looked at, 11-30's included.
+
+### Attempt A's first night (session 2026-12-09)
+
+Vercel's `daily-a` (`5 23 * * 1-5`) fired at 23:31 UTC, 18:31 ET.
+- **Nightly 48431325486** (23:31–23:40 UTC):
+  - SPY's latest bar was 2026-12-08 at its start;
+  - 158 of 5,575 tickers (2.8%) had no 2026-12-09 bar, over the 1% rule;
+  - so `stale_data`, written at 23:39:00 UTC, with no ideas.
+- **Swing 48431328980** (23:31–23:45 UTC): `fresh_pct` 97.18 and `stale` false, so it decided the session.
+  - SCAN lines for all five sleeves, `decided_at` 23:41:03 UTC;
+  - 20 BUYs (T 11, P 9) and 14 SELLs (T 13, I 1);
+  - ledger commit `e03c98b`.
+- **Attempt B** (`daily-b`, `5 6 * * 2-6`) fired at 06:35 UTC on 2026-12-10, 01:35 ET:
+  - nightly 48488522448 (06:35–06:39 UTC) rescanned 2026-12-09 with 1 ticker short of its bar (`stale_tickers_skipped=1`), so `scan_log` 2026-12-09 is `success`, written at 06:38:32 UTC;
+  - swing 48488524931 exited at once: "Every sleeve has decided session 2026-12-09: nothing to do."
+  - GitHub's fallback crons had not created a run for the session by then.
+
+The session's bar by a run's start time (ET), extending the table of 2026-12-09:
+
+| Start, ET | Bars present | Runs |
+|---|---|---|
+| 17:23–17:44 | about 97% (97.0–97.41) | 46759251697, 46986552488, 46987928678 |
+| 18:31 | about 97% (swing 97.18; the nightly missed 2.8%) | 48431325486, 48431328980 |
+| 20:54–20:59 | 8–48% | 47247460005, 47248077397, 47966880435, 47966883096, 48209133913, 48209136687 |
+| 22:34 onward | 99.9–100% | 47028671357, 47271019589, 47501532356, 47502397221, 48052974389, 48053909918, 48302865990, 48305167747, 48488522448 (01:35 ET, 1 missing) |
+
+So at 18:31 ET the swing decides with about 3% of bars missing, while the Ideas scan waits for complete data.
+
+### Changes (PR #100)
+- **Attempt A** moves to `5 4 * * 2-6` (`frontend/vercel.json`): 23:05 ET, 00:05 in summer, inside the window where every observed run had complete bars. B (`5 6 * * 2-6`), C (`5 10 * * 2-6`), health, saturday and GitHub's crons are unchanged. So are the swing's 95% and the nightly's 1% rules.
+- **The nightly's second D10 check** (`jobs/generate_signals.py`). #99 checked only at the start, and a full run takes 7.5–10.6 minutes. A whole-universe scan now checks again right before it writes the session's results.
+  - If the next open has passed, it writes nothing for the session: no lifecycle, signals, `signals_history`, exclusions file or `scan_log` row.
+  - It keeps an existing `scan_log` row, or else writes #99's `missed` row, and logs "This run crossed session ...'s next open".
+  - Refresh (`--tickers`) is not affected.
+
+### Session 2026-11-30: the evidence
+
+All three runs were dispatched by hand on 2026-12-01, during that day's session, after its 14:30 UTC open:
+
+| Job | Run | UTC | Commit | Decided |
+|---|---|---|---|---|
+| nightly | 46684557920 | 15:53–16:02 | 8ae4a4b | the session (`success`, 1 idea) |
+| swing | 46684670099 | 15:54–16:24 | 8ae4a4b | sleeves T, E, N, P |
+| swing | 46698960225 | 17:05–17:33 | cecfd45 | sleeve I |
+
+**Nightly:**
+- Ticker bars:
+  - The refresh asked for `end` = 2026-12-01. yfinance reads that as 00:00 ET and excludes it; the log shows "1d 2026-11-20 -> 2026-12-01", and "2025-06-17 -> 2026-12-01" for full refetches.
+  - The Cross-Sectional ranking ran on session 2026-11-30, the last date across the panel.
+  - So no ticker had a 12-01 bar.
+- SPY (regime): `end` was the runner's date, 12-01, which is excluded. The log shows "Date: 2026-11-30". The HMM path did not run.
+- SEC filings: a report counts for session `as_of` only when accepted by 20:00 ET that day (`src/earnings_pit.py`), whatever the run's clock.
+- **VIX: a 12-01 bar reached the decision.**
+  - `apply_vix_override` reads `yf.Ticker("^VIX").history(period="1d")`, the latest bar, with no end. At 15:54 UTC on 12-01 that was 12-01's partial bar ("[VIX] VIX level: 19.9 (Normal)").
+  - The override acts only above 40 (`VIX_EMERGENCY_THRESHOLD`), and ^VIX closed at 21.96 on 11-30 (Yahoo, read 2026-12-10). So the regime and the strategy set were the same as with the session's close: the bar reached the decision without changing it.
+- Lifecycle: it reads the cache; the nightly reads no other intraday quote.
+
+**Swing, both runs:**
+- Prices: `update_live_prices` saves each ticker's bars only through `latest_completed_session()`, which was 2026-11-30 at both runs (`src/swing/live.py`, `save`). The decisions read the saved files, so Yahoo's partial 12-01 bars were dropped before use. Both runs logged "Latest completed NYSE session: 2026-11-30" and `latest_bar` 2026-11-30.
+- Filings: the rules count 8-Ks accepted by 20:00 ET on t (`src/swing/events.py`, `src/swing/engine.py`; `tests/test_swing_pit.py`). The Form 4 days and EDGAR daily indexes run through the session.
+- No 12-01 bar reached a swing decision.
+
+### Session 2026-11-30: the outcome
+- **Swing:** 11-30 stays as recorded. The review's swing section adds a secondary table without its signals, labelled "secondary: excludes 2026-11-30 (decided after its next open); not part of the pre-registered verdict" (`scripts/forward_test_review.py`). The swing report is report-only, and its primary tables are unchanged.
+- **Ideas: stopped and asked, nothing changed.**
+  - The prompt's treatment for a decision that a later bar reached is to record 11-30 as a gap and have the review handle it like the gap sessions.
+  - The review's LIVE population is the ideas of `scan_log` successes, as `docs/forward-test-reviews.md` registers it: "LIVE: Ideas issued by a successful nightly from scan date 2026-10-20 on. Excluded: OBE (2026-10-16) and anything before 2026-10-20."
+  - The 11-30 nightly succeeded and issued one idea. Excluding it would change that population, and the file says "Nothing in this file changes after results exist."
+  - The Ideas treatment of 11-30 waits for the user's decision.
+- **Not changed (out of scope), the VIX read:**
+  - The live VIX check still reads the latest ^VIX bar, while the backtest's override uses the session's VIX close (`scripts/validate_backtest_pipeline.py`).
+  - Under D10 every decision comes before the next open, so the latest bar is the session's, unless Yahoo posts a ^VIX bar for the next day before an attempt (C fires 05:00–07:00 ET). Whether it does was not checked.

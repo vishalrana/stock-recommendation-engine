@@ -107,20 +107,22 @@ GitHub starts scheduled runs late, and the delay kept growing: a median of 9.2 h
 - It accepts only Vercel's cron calls, which send `Authorization: Bearer <CRON_SECRET>`. Anything else gets 401. Without `CRON_SECRET` or `GH_DISPATCH_TOKEN` it dispatches nothing and answers 503.
 - It calls GitHub's `workflow_dispatch` with `GH_DISPATCH_TOKEN`, then logs each dispatch's HTTP status and the token's expiry header (`GitHub-Authentication-Token-Expiration`). It never logs the token.
 
-**Schedules** (`frontend/vercel.json`, UTC). On the Hobby plan a cron fires anywhere in its hour (seen: 01:57 for `5 1`).
+**Schedules** (`frontend/vercel.json`, in UTC). On the Hobby plan a cron fires anywhere in its hour (seen: 01:57 for `5 1`, 23:31 for `5 23`). ET is UTC-5 in winter and UTC-4 in summer; IST is UTC+5:30 all year.
 
-| Job | Schedule | Fires (winter ET; summer one hour later) | Dispatches |
-|---|---|---|---|
-| `daily-a` | `5 23 * * 1-5` | 18:00-19:00 ET, the session's evening | `nightly_scan.yml` with `skip_if_done=true`, then `swing_signals.yml` with `dry_run=false` |
-| `daily-b` | `5 6 * * 2-6` | 01:00-02:00 ET | the same |
-| `daily-c` | `5 10 * * 2-6` | 05:00-06:00 ET, at least 3.5 hours before the open (2.5 in summer) | the same |
-| `health` | `10 15 * * *` | after the open | `workflow_health.yml` |
-| `saturday` | `20 12 * * 6` | | `parity_replay.yml` (the week's latest successful session) and `forward_test_review.yml` (a review only when one is due) |
+| Job | Schedule (UTC) | Fires, UTC | Fires, ET (winter / summer) | Fires, IST | Dispatches |
+|---|---|---|---|---|---|
+| `daily-a` | `5 4 * * 2-6` | 04:00-05:00 Tue-Sat | 23:00-00:00 Mon-Fri, the session's night / 00:00-01:00 Tue-Sat | 09:30-10:30 Tue-Sat | `nightly_scan.yml` with `skip_if_done=true`, then `swing_signals.yml` with `dry_run=false` |
+| `daily-b` | `5 6 * * 2-6` | 06:00-07:00 Tue-Sat | 01:00-02:00 / 02:00-03:00 | 11:30-12:30 | the same |
+| `daily-c` | `5 10 * * 2-6` | 10:00-11:00 Tue-Sat | 05:00-06:00 / 06:00-07:00, at least 3.5 hours before the open (2.5 in summer) | 15:30-16:30 | the same |
+| `health` | `10 15 * * *` | 15:00-16:00 daily | 10:00-11:00 / 11:00-12:00, after the open | 20:30-21:30 | `workflow_health.yml` |
+| `saturday` | `20 12 * * 6` | 12:00-13:00 Sat | 07:00-08:00 / 08:00-09:00 | 17:30-18:30 | `parity_replay.yml` (the week's latest successful session) and `forward_test_review.yml` (a review only when one is due) |
+
+`daily-a` ran at `5 23 * * 1-5` (18:00-19:00 ET) until 2026-12-10. On its first night (2026-12-09, 18:31 ET) 2.8% of the bars were still missing: the nightly wrote `stale_data` and the swing decided at 97%. Every run from 22:34 ET on had complete bars. It now shares its hour with GitHub's fallback nightly cron (`0 4 * * 2-6`); the concurrency group queues them, and the later one skips a session that succeeded.
 
 **How a session gets decided** (D9 and D10, 2026-12-09):
 1. The first attempt that finds fresh data decides it: the nightly with at most 1% of tickers lacking the session's bar (`MAX_STALE_TICKER_SHARE`), the swing with SPY's bar and at least 95% of tickers (`MIN_FRESH_PCT`). An attempt with stale data publishes nothing and fails closed: the nightly writes `stale_data`, the swing reconciles exits only.
 2. If all three attempts find stale data, GitHub's late crons are the last fallback.
-3. At the session's next open (09:30 ET) the window closes. A run after it decides nothing: the swing writes `GAP` lines for each sleeve that has not decided the session, and the nightly writes a `missed` row if the session has no `scan_log` row (an existing `stale_data` row already records the gap and its cause).
+3. At the session's next open (09:30 ET) the window closes. A run after it decides nothing: the swing writes `GAP` lines for each sleeve that has not decided the session, and the nightly writes a `missed` row if the session has no `scan_log` row (an existing `stale_data` row already records the gap and its cause). The swing checks when it reaches its decision. The nightly checks at its start and again right before it writes the session's results, so a scan that crosses the open writes nothing (2026-12-10).
 4. Why several attempts: around 21:00 ET Yahoo's daily bar for the session was missing for most tickers on three sessions, while runs from 22:34 ET on had it (`docs/research-history.md`, diagnosis of 2026-12-09). Attempts hours apart, with no retry loop against Yahoo.
 
 **Safe to re-run.** Every attempt, and any manual run, is idempotent. The nightly skips a session `scan_log` holds as `success` (`skip_if_done`) and rescans a stale one. The swing stops before any download when every sleeve has decided the latest session (`processed_session` in `swing_sleeve_status`, which a D10 gap also moves on), and never issues a BUY twice. GitHub's late crons do the same. The workflows' concurrency groups keep runs from overlapping.
@@ -145,4 +147,4 @@ GitHub starts scheduled runs late, and the delay kept growing: a median of 9.2 h
 
 **Turn the trigger off:** remove the `crons` entries from `frontend/vercel.json`, or disable them in the Vercel project's Cron Jobs settings, and redeploy. GitHub's crons keep running. If the trigger goes for good, revoke `GH_DISPATCH_TOKEN` and move the app's Refresh button to another token first.
 
-**Check it works:** in Actions, `workflow_dispatch` runs of `nightly_scan.yml` and `swing_signals.yml` appear three times a session: 23:00-00:00 UTC Monday to Friday, then 06:00-07:00 and 10:00-11:00 UTC Tuesday to Saturday. After the first fresh attempt, the later swing runs take about a minute and the nightly's skip.
+**Check it works:** in Actions, `workflow_dispatch` runs of `nightly_scan.yml` and `swing_signals.yml` appear three times a session: 04:00-05:00, 06:00-07:00 and 10:00-11:00 UTC, Tuesday to Saturday. After the first fresh attempt, the later swing runs take about a minute and the nightly's skip.

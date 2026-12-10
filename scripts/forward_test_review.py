@@ -52,6 +52,11 @@ LIVE_START = "2026-10-20"
 COST = 0.10            # % per side: the harness's TRANSACTION_COST_PCT_PER_SIDE
 PLACEBO_DRAWS = 200    # the harness's per-idea placebo
 POPULATIONS = ("LIVE", "REPLAY", "COMBINED")
+# Swing session 2026-11-30 was decided after its next open (runs of 2026-12-01; D10 came on 2026-12-09). No bar dated
+# 2026-12-01 reached those decisions, so it stays in the swing report; a secondary table shows it without
+# (docs/research-history.md, 2026-12-10).
+SWING_SECONDARY_EXCLUDES = "2026-11-30"
+SWING_SECONDARY_LABEL = "secondary: excludes 2026-11-30 (decided after its next open); not part of the pre-registered verdict"
 
 
 def reviews(doc_path: str = DOC) -> List[Tuple[str, date]]:
@@ -164,25 +169,31 @@ def status_doc(label: str, review_date: date, decision: Dict[str, Any], run_id: 
     return {"state": decision["state"], "review": label, "date": review_date.isoformat(), "run_id": run_id, "message": msg}
 
 
+def _sleeve(rs: List[Dict], marks: Dict[Any, Optional[float]], placebo_median: Dict[Any, Optional[float]]) -> Dict[str, Any]:
+    from scripts.validate_backtest_pipeline import block_bootstrap_ci
+    closed = [r for r in rs if r["status"] == "closed" and r.get("beta_adj_pct") is not None]
+    o = [marks[r["id"]] for r in rs if r["status"] == "open" and marks.get(r["id"]) is not None]
+    diffs = [(r["beta_adj_pct"] - placebo_median[r["id"]], r["signal_date"][:7]) for r in closed
+             if placebo_median.get(r["id"]) is not None]
+    pd_ = {"note": "below 20 closed signals: counts only"}
+    if len(diffs) >= 20:
+        v, mo = np.array([d for d, _ in diffs]), np.array([m for _, m in diffs])
+        lo, hi = block_bootstrap_ci(v, mo, np.mean, n_boot=BOOTSTRAP, seed=SEED)
+        pd_ = {"n": len(diffs), "mean_pct": round(float(v.mean()), 4), "ci95": None if lo is None else [round(lo, 4), round(hi, 4)]}
+    return {"signals": len(rs), "open": sum(r["status"] == "open" for r in rs), "closed": len(closed),
+            "M1": m1([r["beta_adj_pct"] for r in closed], [r["signal_date"][:7] for r in closed]),
+            "M2": m2([r["beta_adj_pct"] for r in closed], o), "placebo_paired_diff": pd_}
+
+
 def swing_report(rows: List[Dict], marks: Dict[Any, Optional[float]], placebo_median: Dict[Any, Optional[float]]) -> Dict[str, Any]:
     """Per sleeve, report only: M1 and M2 on shadow signals (voided excluded) and the paired difference
-    against the live placebo median per signal (SwingPlacebo, 200 runs) with its CI."""
-    from scripts.validate_backtest_pipeline import block_bootstrap_ci
+    against the live placebo median per signal (SwingPlacebo, 200 runs) with its CI. Each sleeve also carries
+    the same measures without the signals of SWING_SECONDARY_EXCLUDES (secondary, outside the rules)."""
     out = {}
     for sl in ("T", "E", "N", "P", "I"):
         rs = [r for r in rows if r["sleeve"] == sl and r["status"] != "void"]
-        closed = [r for r in rs if r["status"] == "closed" and r.get("beta_adj_pct") is not None]
-        o = [marks[r["id"]] for r in rs if r["status"] == "open" and marks.get(r["id"]) is not None]
-        diffs = [(r["beta_adj_pct"] - placebo_median[r["id"]], r["signal_date"][:7]) for r in closed
-                 if placebo_median.get(r["id"]) is not None]
-        pd_ = {"note": "below 20 closed signals: counts only"}
-        if len(diffs) >= 20:
-            v, mo = np.array([d for d, _ in diffs]), np.array([m for _, m in diffs])
-            lo, hi = block_bootstrap_ci(v, mo, np.mean, n_boot=BOOTSTRAP, seed=SEED)
-            pd_ = {"n": len(diffs), "mean_pct": round(float(v.mean()), 4), "ci95": None if lo is None else [round(lo, 4), round(hi, 4)]}
-        out[sl] = {"signals": len(rs), "open": sum(r["status"] == "open" for r in rs), "closed": len(closed),
-                   "M1": m1([r["beta_adj_pct"] for r in closed], [r["signal_date"][:7] for r in closed]),
-                   "M2": m2([r["beta_adj_pct"] for r in closed], o), "placebo_paired_diff": pd_}
+        out[sl] = _sleeve(rs, marks, placebo_median)
+        out[sl]["secondary"] = _sleeve([r for r in rs if r["signal_date"][:10] != SWING_SECONDARY_EXCLUDES], marks, placebo_median)
     return out
 
 
@@ -217,14 +228,17 @@ def render(label: str, review_date: date, end: date, run_id: Optional[str], pops
     L += ["", "## Scan funnel (successful nightlies in the window)", "", "| Count | Sum |", "|---|---|"]
     L += [f"| {k} | {v} |" for k, v in funnel.items()]
     if swing:
-        L += ["", "## Swing sleeves (report only)", "", "| Sleeve | Signals | Open | Closed | M1 | M2 | Placebo paired diff |",
-              "|---|---|---|---|---|---|---|"]
-        for sl, x in swing.items():
-            pdx = x["placebo_paired_diff"]
-            L.append(f"| {sl} | {x['signals']} | {x['open']} | {x['closed']} | {_m1_text(x['M1'])} | {x['M2']:+.2f} | "
-                     + (f"{pdx['mean_pct']:+.2f} (CI {pdx['ci95'][0]:+.2f} to {pdx['ci95'][1]:+.2f})" if pdx.get("ci95") else pdx.get("note", "n/a"))
-                     + " |")
+        head = ["| Sleeve | Signals | Open | Closed | M1 | M2 | Placebo paired diff |", "|---|---|---|---|---|---|---|"]
+        L += ["", "## Swing sleeves (report only)", ""] + head + [_swing_row(sl, x) for sl, x in swing.items()]
+        L += ["", f"Swing sleeves, {SWING_SECONDARY_LABEL}:", ""] + head + [_swing_row(sl, x["secondary"]) for sl, x in swing.items()]
     return "\n".join(L) + "\n"
+
+
+def _swing_row(sl: str, x: Dict[str, Any]) -> str:
+    pdx = x["placebo_paired_diff"]
+    return (f"| {sl} | {x['signals']} | {x['open']} | {x['closed']} | {_m1_text(x['M1'])} | {x['M2']:+.2f} | "
+            + (f"{pdx['mean_pct']:+.2f} (CI {pdx['ci95'][0]:+.2f} to {pdx['ci95'][1]:+.2f})" if pdx.get("ci95") else pdx.get("note", "n/a"))
+            + " |")
 
 
 def run_review(label: str, review_date: date, end: date, live: List[Dict], replay: List[Dict], frames: Dict[str, pd.DataFrame],

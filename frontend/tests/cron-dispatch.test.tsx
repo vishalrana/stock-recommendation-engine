@@ -54,7 +54,7 @@ test('cron: vercel.json holds three daily attempts (D9), health after the open, 
   ).crons;
   const byJob = Object.fromEntries(crons.map((c) => [c.path.replace('/cron/dispatch/', ''), c.schedule]));
   assert.deepStrictEqual(byJob, {
-    'daily-a': '5 23 * * 1-5', // the same evening, about 2-3 hours after the close
+    'daily-a': '5 4 * * 2-6', // 23:05 ET (00:05 in summer): every run from 22:34 ET on had complete bars
     'daily-b': '5 6 * * 2-6',
     'daily-c': '5 10 * * 2-6', // at least 3.5 hours before the open (2.5 in summer)
     health: '10 15 * * *', // after the latest session's deadline, its next open (14:30 UTC, 13:30 in summer)
